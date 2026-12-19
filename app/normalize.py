@@ -1,0 +1,146 @@
+"""Text normalisation shared by the matcher and the providers. All functions are pure."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+
+# Words that change *which recording* a track is. Only penalised when one side lacks them.
+VERSION_FLAGS = ("live", "remix", "instrumental", "acoustic")
+
+_DASHES = re.compile(r"[\u2010-\u2015\u2212]")
+_FEAT_WORD = r"(?:feat\.?|ft\.?|featuring|with)"
+_FEAT_BRACKET = re.compile(rf"[\(\[]\s*{_FEAT_WORD}\s[^\)\]]*[\)\]]", re.IGNORECASE)
+_FEAT_TRAILING = re.compile(r"\s(?:feat\.?|ft\.?|featuring)\s.*$", re.IGNORECASE)
+_VERSION_WORDS = (
+    r"remaster(?:ed)?|re-?master|radio edit|edit|single version|album version|version|"
+    r"deluxe(?: edition)?|expanded edition|edition|live|mono|stereo|explicit|clean|"
+    r"bonus track|original mix|extended mix|mix|remix|anniversary|demo|instrumental|acoustic"
+)
+_VERSION_BRACKET = re.compile(
+    rf"\s*[\(\[][^\)\]]*\b(?:{_VERSION_WORDS})\b[^\)\]]*[\)\]]", re.IGNORECASE
+)
+_VERSION_DASH = re.compile(rf"\s+-\s+[^-]*\b(?:{_VERSION_WORDS})\b.*$", re.IGNORECASE)
+_ANY_BRACKET = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]")
+_NON_WORD = re.compile(r"[^\w\s]|_")
+_SPACES = re.compile(r"\s+")
+_LEADING_THE = re.compile(r"^the\s+")
+
+# YouTube title junk: a bracket made only of these words is removed, e.g. "(Official Video)",
+# "[Official Audio]", "( Video Lyric )", "(Video Oficial)", "(Performance Video) [HD]".
+_YT_JUNK_WORD = (
+    r"official|oficial|officiel|music|musical|lyrics?|letra|video|videoclip|clip|audio|"
+    r"visuali[sz]er|performance|hd|hq|4k|1080p|720p|mv|m/v|full|song|explicit"
+)
+_YT_JUNK_BRACKET = re.compile(
+    rf"\s*[\(\[\u3010]\s*(?:{_YT_JUNK_WORD})(?:[\s/&|,.]+(?:{_YT_JUNK_WORD}))*\s*[\)\]\u3011]",
+    re.IGNORECASE,
+)
+_YT_JUNK_TRAILING = re.compile(
+    r"\s+(?:hd|hq|4k|(?:official|oficial)(?:\s+(?:music|lyric|performance))?"
+    r"\s+(?:video|audio|visuali[sz]er))\s*$",
+    re.IGNORECASE,
+)
+_YT_PIPE = re.compile(r"\s+[|\u2502]\s+.*$")
+_CHANNEL_SUFFIX = re.compile(r"(?:\s*-\s*topic|vevo|\s+official|\s+oficial)\s*$", re.IGNORECASE)
+
+
+def fold(text: str) -> str:
+    """Lowercase, fold accents (NFKD), unify dashes and quotes."""
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = _DASHES.sub("-", text).replace("\u2019", "'").replace("\u2018", "'")
+    return text.lower()
+
+
+def _finish(text: str) -> str:
+    text = text.replace("&", " and ").replace("+", " and ")
+    text = _NON_WORD.sub(" ", text)
+    return _SPACES.sub(" ", text).strip()
+
+
+def strip_featuring(text: str) -> str:
+    text = _FEAT_BRACKET.sub("", text)
+    return _FEAT_TRAILING.sub("", text).strip()
+
+
+def strip_versions(text: str) -> str:
+    """Drop "(Remastered 2011)", "- Radio Edit", "(Deluxe)", "(Live)" style suffixes."""
+    previous = None
+    while previous != text:
+        previous = text
+        text = _VERSION_BRACKET.sub("", text)
+        text = _VERSION_DASH.sub("", text)
+    return text.strip()
+
+
+def version_flags(text: str) -> frozenset[str]:
+    folded = fold(text)
+    return frozenset(w for w in VERSION_FLAGS if re.search(rf"\b{w}\b", folded))
+
+
+def normalize_title(title: str) -> str:
+    """Comparable core title: folded, featuring/version info and punctuation removed."""
+    return _finish(strip_versions(strip_featuring(fold(title))))
+
+
+def normalize_title_bare(title: str) -> str:
+    """Like :func:`normalize_title` but also drops every bracketed part."""
+    return _finish(_ANY_BRACKET.sub("", strip_versions(strip_featuring(fold(title)))))
+
+
+def normalize_artist(artist: str) -> str:
+    text = _finish(strip_featuring(fold(artist)))
+    return _LEADING_THE.sub("", text)
+
+
+_ARTIST_SPLIT = re.compile(
+    r"\s*(?:,|;|/|\s&\s|\sand\s|\sx\s|\svs\.?\s|\sfeat\.?\s|\sft\.?\s|\sfeaturing\s|\swith\s)\s*",
+    re.IGNORECASE,
+)
+
+
+def split_artists(artist: str) -> list[str]:
+    """Split "A, B & C feat. D" into its parts (the full string is kept too)."""
+    parts = [p for p in _ARTIST_SPLIT.split(artist) if p.strip()]
+    return [artist, *parts] if len(parts) > 1 else [artist]
+
+
+def search_title(title: str) -> str:
+    """Title as used in a Navidrome query: featuring info removed, punctuation kept."""
+    return _SPACES.sub(" ", strip_featuring(title)).strip()
+
+
+def search_title_bare(title: str) -> str:
+    """Title for the last-resort query: no brackets, featuring or version suffixes."""
+    text = strip_versions(strip_featuring(title))
+    return _SPACES.sub(" ", _ANY_BRACKET.sub("", text)).strip()
+
+
+def clean_youtube_title(title: str) -> str:
+    """Remove "(Official Video)", "[Official Audio]", "(Lyrics)", "HD", "| extra" etc."""
+    text = _DASHES.sub("-", title)
+    text = _YT_PIPE.sub("", text)
+    previous = None
+    while previous != text:
+        previous = text
+        text = _YT_JUNK_BRACKET.sub("", text)
+        text = _YT_JUNK_TRAILING.sub("", text)
+    return _SPACES.sub(" ", text).strip(" -")
+
+
+def clean_channel_name(channel: str) -> str:
+    """ "Artist - Topic" / "ArtistVEVO" / "Artist Official" -> "Artist"."""
+    return _CHANNEL_SUFFIX.sub("", channel).strip()
+
+
+def split_artist_title(title: str) -> tuple[str, str] | None:
+    """Split "Artist - Title" (first " - " only); None if there is no separator."""
+    text = _DASHES.sub("-", title)
+    if " - " not in text:
+        return None
+    artist, _, rest = text.partition(" - ")
+    artist, rest = artist.strip(), rest.strip()
+    if not artist or not rest:
+        return None
+    return artist, rest

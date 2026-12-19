@@ -1,0 +1,167 @@
+"""YouTube / YouTube Music provider: reads playlist metadata with yt-dlp (no media is fetched)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
+from typing import Any
+
+import yt_dlp
+
+from app.normalize import (
+    clean_channel_name,
+    clean_youtube_title,
+    normalize_artist,
+    split_artist_title,
+    split_artists,
+)
+from app.providers.base import ProviderError, SourcePlaylist, SourceTrack
+from app.urls import PlaylistRef
+
+log = logging.getLogger(__name__)
+
+UNAVAILABLE_TITLES = frozenset({"[private video]", "[deleted video]", "[unavailable video]"})
+MAX_FULL_EXTRACTIONS = 30
+FULL_EXTRACTION_CONCURRENCY = 4
+
+Extractor = Callable[[str, dict[str, Any]], dict[str, Any]]
+
+
+class _QuietLogger:
+    def debug(self, msg: str) -> None:
+        pass
+
+    def info(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        pass
+
+    def error(self, msg: str) -> None:
+        log.debug("yt-dlp error: %s", msg[:200])
+
+
+def _base_options() -> dict[str, Any]:
+    return {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "skip_download": True,  # metadata only, always
+        "ignore_no_formats_error": True,
+        "socket_timeout": 15,
+        "cachedir": False,
+        "logger": _QuietLogger(),
+    }
+
+
+def ytdlp_extract(url: str, extra: dict[str, Any]) -> dict[str, Any]:
+    """Run yt-dlp metadata extraction (``download=False``). Blocking; call in a thread."""
+
+    try:
+        with yt_dlp.YoutubeDL({**_base_options(), **extra}) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except yt_dlp.utils.YoutubeDLError as exc:
+        raise ProviderError(
+            "This YouTube playlist couldn't be read. It may be private, deleted or region-locked."
+        ) from exc
+    return ydl.sanitize_info(info) if isinstance(info, dict) else {}
+
+
+def needs_full_extraction(entry: dict[str, Any]) -> bool:
+    """A flat entry lacks a reliable artist: no artist field, no Topic channel, no "A - B"."""
+    title = str(entry.get("title") or "").strip()
+    if not title or title.lower() in UNAVAILABLE_TITLES:
+        return False
+    if entry.get("artists") or entry.get("artist"):
+        return False
+    channel = str(entry.get("channel") or entry.get("uploader") or "")
+    if channel.lower().endswith(" - topic"):
+        return False
+    return split_artist_title(clean_youtube_title(title)) is None
+
+
+def _orient(split: tuple[str, str], channel: str) -> tuple[str, str]:
+    """Return ``(artist, title)``; swaps "Title - Artist" when only the right side names
+    the uploading channel."""
+    left, right = split
+    who = normalize_artist(channel)
+    if who and who in normalize_artist(right) and who not in normalize_artist(left):
+        return right, left
+    return left, right
+
+
+def entry_to_track(entry: dict[str, Any]) -> SourceTrack | None:
+    raw_title = str(entry.get("track") or entry.get("title") or "").strip()
+    if not raw_title or raw_title.lower() in UNAVAILABLE_TITLES:
+        return None
+    title = clean_youtube_title(raw_title)
+
+    artists: list[str] = []
+    if isinstance(entry.get("artists"), list):
+        artists = [str(a).strip() for a in entry["artists"] if str(a).strip()]
+    elif entry.get("artist"):
+        artists = [a.strip() for a in str(entry["artist"]).split(",") if a.strip()]
+
+    channel = str(entry.get("channel") or entry.get("uploader") or "").strip()
+    if not artists:
+        split = None if channel.lower().endswith(" - topic") else split_artist_title(title)
+        if split:
+            artist_part, title = _orient(split, clean_channel_name(channel))
+            title = clean_youtube_title(title)
+            parts = split_artists(artist_part)
+            artists = parts[1:] or parts
+        elif channel:
+            artists = [clean_channel_name(channel)]
+
+    duration = entry.get("duration")
+    album = entry.get("album")
+    return SourceTrack(
+        title=title or raw_title,
+        artists=artists,
+        album=str(album) if album else None,
+        duration_ms=int(duration * 1000)
+        if isinstance(duration, int | float) and duration
+        else None,
+        source_id=str(entry["id"]) if entry.get("id") else None,
+    )
+
+
+class YouTubeProvider:
+    def __init__(self, extract: Extractor = ytdlp_extract) -> None:
+        self._extract = extract
+
+    async def fetch(self, ref: PlaylistRef, max_tracks: int) -> SourcePlaylist:
+        options = {"extract_flat": "in_playlist", "playlistend": max_tracks + 1}
+        info = await asyncio.to_thread(self._extract, ref.canonical_url, options)
+        entries = [e for e in info.get("entries") or [] if isinstance(e, dict)]
+        if not entries:
+            raise ProviderError("That YouTube playlist is empty, private or unavailable.")
+        entries = entries[: max_tracks + 1]
+        await self._enrich(entries)
+
+        tracks = [t for t in (entry_to_track(e) for e in entries) if t is not None]
+        playlist = SourcePlaylist(name=str(info.get("title") or "Imported playlist"), tracks=tracks)
+        skipped = len(entries) - len(tracks)
+        if skipped:
+            playlist.warnings.append(f"{skipped} private or deleted videos were skipped.")
+        return playlist
+
+    async def _enrich(self, entries: list[dict[str, Any]]) -> None:
+        """Full extraction, only for entries whose artist can't be worked out (bounded)."""
+        targets = [e for e in entries if e.get("id") and needs_full_extraction(e)]
+        targets = targets[:MAX_FULL_EXTRACTIONS]
+        semaphore = asyncio.Semaphore(FULL_EXTRACTION_CONCURRENCY)
+
+        async def one(entry: dict[str, Any]) -> None:
+            url = f"https://www.youtube.com/watch?v={entry['id']}"
+            async with semaphore:
+                try:
+                    full = await asyncio.to_thread(self._extract, url, {"noplaylist": True})
+                except ProviderError:
+                    return
+            for key in ("track", "artists", "artist", "album", "duration"):
+                if full.get(key):
+                    entry[key] = full[key]
+
+        await asyncio.gather(*(one(e) for e in targets))
