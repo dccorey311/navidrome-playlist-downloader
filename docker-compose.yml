@@ -1,10 +1,12 @@
 # Portainer stack: Stacks > Add stack > Repository (or Web editor), then set the
 # environment variables from .env.example in the stack's "Environment variables" section.
+# The image is built by GitHub Actions (.github/workflows/image.yml) and pulled from GHCR,
+# so Portainer never has to build anything. To build locally instead:
+#   docker build -t ghcr.io/dccorey311/navidrome-playlist-importer:latest .
 services:
   playlist-importer:
-    build:
-      context: .
-    image: navidrome-playlist-importer:latest
+    image: ghcr.io/dccorey311/navidrome-playlist-importer:${IMAGE_TAG:-latest}
+    pull_policy: always
     container_name: playlist-importer
     restart: unless-stopped
     environment:

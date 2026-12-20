@@ -60,9 +60,15 @@ Logins are limited to 5 failures per IP in 10 minutes, followed by a 15-minute l
    Networks. It is often `<stackname>_default`.
 2. Portainer > **Stacks > Add stack**.
    - **Repository**: point it at this Git repository. The compose path is
-     `docker-compose.yml`. Portainer builds the image from the `Dockerfile`.
-   - Or **Web editor**: paste `docker-compose.yml`. This needs the image to be built
-     somewhere first, so the repository option is simpler.
+     `docker-compose.yml`.
+   - Or **Web editor**: paste `docker-compose.yml`.
+
+   Either way Portainer only pulls the image. GitHub Actions
+   (`.github/workflows/image.yml`) runs the tests and builds
+   `ghcr.io/dccorey311/navidrome-playlist-importer` on every push to `main`, so nothing
+   is built on the Docker host. This matters on TrueNAS, where the Portainer app can't
+   run builds (`mkdir /.docker: permission denied`). Each image is also tagged with its
+   short commit SHA; set `IMAGE_TAG` to pin one.
 3. Under **Environment variables**, add the values from `.env.example`. At minimum set
    `NAVIDROME_NETWORK`, `NAVIDROME_URL` (e.g. `http://navidrome:4533`, using the Navidrome
    container or service name) and `NAVIDROME_PUBLIC_URL`.
@@ -99,8 +105,9 @@ YouTube changes often, so yt-dlp needs regular updates. It is pinned in
 git commit -am "Bump yt-dlp" && git push
 ```
 
-Then in Portainer: **Stacks > (stack) > Pull and redeploy**, with re-pull/rebuild
-enabled. You can also edit the `yt-dlp==` line by hand and redeploy.
+Wait for the **Build image** workflow on GitHub to finish, then in Portainer use
+**Stacks > (stack) > Pull and redeploy** with "Re-pull image" enabled. You can also edit
+the `yt-dlp==` line by hand and push.
 
 ## Development
 
