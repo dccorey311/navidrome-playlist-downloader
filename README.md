@@ -1,159 +1,165 @@
-# Navidrome Playlist Importer
+# MeTube
 
-A small self-hosted web app for a shared Navidrome server. A user pastes a Spotify or
-YouTube Music playlist link and logs in with **their own** Navidrome account. The app
-matches every track against the existing Navidrome library and shows the matches for
-review. The user unticks wrong matches, then the playlist is created in **their**
-account. Tracks that aren't in the library are listed as "missing".
+![Build Status](https://github.com/alexta69/metube/actions/workflows/main.yml/badge.svg)
+![Docker Pulls](https://img.shields.io/docker/pulls/alexta69/metube.svg)
 
-**Nothing is ever downloaded or acquired.** The app only matches against what is already
-in the library. It reads playlist metadata (titles, artists, durations) and nothing else.
+MeTube is a self-hosted web UI for [yt-dlp](https://github.com/yt-dlp/yt-dlp). Paste a link from YouTube or [hundreds of other sites](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md), and it downloads to your server:
 
-Other features:
+* Video, audio, subtitles and thumbnails — from single videos, whole playlists or entire channels.
+* [Subscriptions](https://github.com/alexta69/metube/wiki/Subscriptions) to channels and playlists, which queue new uploads as they appear.
+* Per-download choices of quality, format and folder, plus server-wide [yt-dlp options and presets](https://github.com/alexta69/metube/wiki/yt-dlp-options).
 
-- Review screen with per-track checkboxes, a choice of the top 3 candidates, filters,
-  bulk actions and counters.
-- Create a new playlist or append to one you already have, optionally public.
-- The missing tracks can be copied or saved as CSV.
-- A playlist manager for your own playlists: view, remove tracks, reorder, rename,
-  public/private, delete.
+📖 **Guides, recipes and a troubleshooting FAQ live in the [wiki](https://github.com/alexta69/metube/wiki)** — many feature requests are already a recipe there, so check it before filing one.
 
-## How it works
+![screenshot1](https://github.com/alexta69/metube/raw/master/screenshot.gif?v=2)
 
-| Piece | Details |
-| --- | --- |
-| Backend | Python 3.12, FastAPI, httpx, rapidfuzz, yt-dlp (metadata only) |
-| Frontend | Vanilla JS single page served by FastAPI, dark theme, mobile friendly |
-| State | No database. Sessions live in memory only; playlists live in Navidrome |
-| Auth | Subsonic token auth. The password is used once to derive `md5(password + salt)` and is never stored |
+## Quick start
 
-Matching uses Subsonic `search3`. It tries "artist title", then "title", then the bare
-title, and stops at the first query that returns songs. It scores up to 20 candidates by
-title (heaviest), artist, duration (full credit within ±3 s, none beyond ±15 s) and a small
-album bonus. A candidate marked live, remix, instrumental or acoustic is penalised when
-the source track isn't.
-
-- A score ≥ `MATCH_AUTO_TICK_THRESHOLD` is **matched** and ticked.
-- A score from 0.60 up to the threshold is **uncertain** and unticked.
-- Anything lower is **missing**.
-
-## Configuration (environment variables)
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `NAVIDROME_URL` | `http://navidrome:4533` | Navidrome as reached from the container. Fixed server-side, so users can never supply a URL |
-| `NAVIDROME_PUBLIC_URL` | = `NAVIDROME_URL` | Public Navidrome address, used only for "Open in Navidrome" links |
-| `SESSION_TTL_MINUTES` | `120` | Idle session expiry |
-| `MATCH_AUTO_TICK_THRESHOLD` | `0.85` | Score at or above which a match is ticked automatically |
-| `MAX_PLAYLIST_TRACKS` | `500` | Tracks imported per playlist (the rest are ignored, with a warning) |
-| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
-| `TRUSTED_PROXY_HEADER` | `CF-Connecting-IP` | Header with the real client IP, used for login rate limiting. Empty = use the socket peer |
-| `COOKIE_SECURE` | `true` | Keep `true` behind HTTPS. `false` only for plain-http local testing |
-| `FORWARDED_ALLOW_IPS` | `*` | Proxies uvicorn trusts for `X-Forwarded-Proto`/`-For` |
-| `NAVIDROME_NETWORK` | `navidrome_default` | (compose only) the Docker network your Navidrome container is on |
-
-Logins are limited to 5 failures per IP in 10 minutes, followed by a 15-minute lockout.
-
-## Deploy with Portainer
-
-1. Find your Navidrome network: run `docker network ls`, or look under Portainer >
-   Networks. It is often `<stackname>_default`.
-2. Portainer > **Stacks > Add stack**.
-   - **Repository**: point it at this Git repository. The compose path is
-     `docker-compose.yml`.
-   - Or **Web editor**: paste `docker-compose.yml`.
-
-   Either way Portainer only pulls the image. GitHub Actions
-   (`.github/workflows/image.yml`) runs the tests and builds
-   `ghcr.io/dccorey311/navidrome-playlist-importer` on every push to `main`, so nothing
-   is built on the Docker host. This matters on TrueNAS, where the Portainer app can't
-   run builds (`mkdir /.docker: permission denied`). Each image is also tagged with its
-   short commit SHA; set `IMAGE_TAG` to pin one.
-3. Under **Environment variables**, add the values from `.env.example`. At minimum set
-   `NAVIDROME_NETWORK`, `NAVIDROME_URL` (e.g. `http://navidrome:4533`, using the Navidrome
-   container or service name) and `NAVIDROME_PUBLIC_URL`.
-4. Deploy. The container joins the Navidrome network and listens on port 8000 on that
-   network only. No host port is published.
-
-The container runs as a non-root user with a read-only root filesystem, all capabilities
-dropped, `no-new-privileges`, a healthcheck (`/healthz`), resource limits and
-`restart: unless-stopped`.
-
-## Cloudflare Tunnel
-
-1. In Cloudflare Zero Trust > **Networks > Tunnels**, open your tunnel and add a
-   **Public hostname**, e.g. `playlists.example.com`, of type HTTP.
-2. Set the URL to `http://playlist-importer:8000` (the compose service/container name).
-   For that name to resolve, `cloudflared` must run on the same Docker network, either
-   by adding it to `NAVIDROME_NETWORK` or by running it in the same stack. Otherwise,
-   publish a host port and point the tunnel at `http://<host-ip>:<port>`. If you do,
-   restrict that port to the tunnel host, because the IP header is only trustworthy
-   when requests come through Cloudflare.
-3. HTTPS ends at Cloudflare. The app keeps cookies `Secure`, reads the client IP from
-   `CF-Connecting-IP` and trusts `X-Forwarded-Proto` from the proxy.
-4. Optional extra layer: put a **Cloudflare Access** application in front of the hostname
-   with an email allowlist (your friends' addresses). Users then pass Access first and
-   log in to Navidrome second.
-
-## Upgrading yt-dlp
-
-YouTube changes often, so yt-dlp needs regular updates. It is pinned in
-`requirements.txt`.
-
-```sh
-./scripts/upgrade-ytdlp.sh          # pins the latest release in requirements.txt
-git commit -am "Bump yt-dlp" && git push
+```bash
+docker run -d -p 8081:8081 -v /path/to/downloads:/downloads ghcr.io/alexta69/metube
 ```
 
-Wait for the **Build image** workflow on GitHub to finish, then in Portainer use
-**Stacks > (stack) > Pull and redeploy** with "Re-pull image" enabled. You can also edit
-the `yt-dlp==` line by hand and push.
+Or with Docker Compose:
 
-## Development
-
-```sh
-python3.12 -m venv .venv && . .venv/bin/activate
-pip install -r requirements-dev.txt
-pytest
-ruff check .
-COOKIE_SECURE=false NAVIDROME_URL=http://localhost:4533 \
-  uvicorn --factory app.main:build_app --reload
+```yaml
+services:
+  metube:
+    image: ghcr.io/alexta69/metube
+    container_name: metube
+    restart: unless-stopped
+    ports:
+      - "8081:8081"
+    volumes:
+      - /path/to/downloads:/downloads
 ```
 
-The tests mock Navidrome with `httpx.MockTransport` (`tests/fake_navidrome.py`) and cover
-the matcher, title cleaning, URL validation, the Subsonic client, the providers,
-sessions/rate limiting and an end-to-end import → match → create flow.
+Then open `http://<host>:8081` in your browser. Images are multi-arch (amd64/arm64), and also published on Docker Hub as `alexta69/metube`.
 
-## Known limitations
+## Configuration
 
-- **Spotify is scraped, not queried via an API.** The app reads the public embed page
-  (`open.spotify.com/embed/playlist/<id>`). Spotify can change that page at any time;
-  all parsing is in `app/providers/spotify_parse.py`, so a fix lives in one file.
-- **Spotify truncation.** The embed page only lists about the first 100 tracks. The app
-  reads the real count from the regular playlist page and warns: "Spotify only exposed
-  N of M tracks." The embed doesn't include album names, so Spotify matches get no
-  album bonus.
-- **Private and personalised Spotify playlists** (Daily Mix, Discover Weekly and others)
-  usually can't be read. Public editorial playlists do work.
-- **YouTube titles are messy.** The app removes "(Official Video)", "[Official Audio]",
-  "(Lyrics)", "HD" and similar, splits "Artist - Title", and strips " - Topic" and
-  "VEVO" from channel names. Videos whose artist still can't be worked out get a full
-  metadata lookup, capped at 30 per playlist. Expect more "uncertain" rows from YouTube
-  than from Spotify.
-- Sessions are in memory. Restarting the container logs everyone out and drops imports
-  in progress.
-- Reordering uses Navidrome's `createPlaylist` with `playlistId`, which replaces the
-  song list. This is Navidrome behaviour; other Subsonic servers may differ.
+MeTube is configured with environment variables: `-e NAME=value` on the `docker run` command line, or the `environment:` section in Compose. Defaults are the Docker image's; outside Docker, the directories default to the working directory.
 
-## Troubleshooting
+### Runtime and permissions
 
-| Symptom | Fix |
-| --- | --- |
-| "Navidrome is unreachable" | Check that `NAVIDROME_URL` uses the container name and internal port, and that both containers share `NAVIDROME_NETWORK`: `docker exec playlist-importer python -c "import urllib.request;print(urllib.request.urlopen('http://navidrome:4533/ping').status)"` |
-| Login works, then you get logged out right away | You're on plain http with `COOKIE_SECURE=true`. Use the HTTPS hostname, or set `COOKIE_SECURE=false` for local testing only |
-| Everyone shares one rate-limit bucket | `TRUSTED_PROXY_HEADER` doesn't match what your proxy sends. Behind Cloudflare it is `CF-Connecting-IP` |
-| "Wrong username or password" for a valid user | Navidrome token auth must be available for that user. LDAP/external-auth users can't use Subsonic token auth |
-| Spotify "layout changed" error | Spotify changed the embed page. Update `app/providers/spotify_parse.py` |
-| YouTube playlist fails to load | Upgrade yt-dlp (see above). Make sure the playlist is public or unlisted |
-| Progress bar stalls behind a proxy | The UI falls back from SSE to polling automatically. If it still stalls, check proxy timeouts |
-| Container unhealthy | `docker logs playlist-importer`. Logs are JSON lines and never contain passwords, tokens or playlist URLs |
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PUID` / `PGID` | `1000` | User and group MeTube runs as and writes files with. Legacy `UID`/`GID` also work. |
+| `UMASK` | `022` | Umask for the files MeTube creates. |
+| `CHOWN_DIRS` | `true` | Make `PUID:PGID` the owner of the download, state and temp directories at startup. With `false`, MeTube's user must already have access. |
+| `LOGLEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` or `NONE`. |
+| `ENABLE_ACCESSLOG` | `false` | Log every HTTP request. |
+| `DEFAULT_THEME` | `auto` | UI theme: `light`, `dark`, or `auto` to follow the system. |
+
+### Downloads
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `MAX_CONCURRENT_DOWNLOADS` | `3` | Downloads that run at once; the rest wait their turn. |
+| `DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT` | `0` | Default for the **Items Limit** field: how many entries of a playlist or channel to download (`0` = all). |
+| `CLEAR_COMPLETED_AFTER` | `0` | Seconds before finished and failed downloads leave the Completed list (`0` = never). |
+| `DELETE_FILE_ON_TRASHCAN` | `false` | Also delete the file from disk when its entry is removed from Completed. `ask` prompts each time. |
+| `SUBSCRIPTION_DEFAULT_CHECK_INTERVAL` | `60` | Default minutes between checks of a [subscription](https://github.com/alexta69/metube/wiki/Subscriptions). |
+| `SUBSCRIPTION_SCAN_PLAYLIST_END` | `50` | Newest entries fetched each time a subscription is checked. |
+| `SUBSCRIPTION_MAX_SEEN_IDS` | `50000` | Video IDs remembered per subscription, to bound the state file's size. |
+
+### Directories
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `DOWNLOAD_DIR` | `/downloads` | Where downloads are saved. |
+| `AUDIO_DOWNLOAD_DIR` | same as `DOWNLOAD_DIR` | Where audio-only downloads are saved, to keep them apart from video. |
+| `TEMP_DIR` | `/downloads` | Where files are written while downloading. An SSD or `tmpfs` is faster, but on a RAM disk interrupted downloads can't resume. |
+| `STATE_DIR` | `/downloads/.metube` | Where MeTube keeps its queue, history, subscriptions and uploaded cookies. |
+| `CUSTOM_DIRS` | `true` | Show a **Download Folder** field under Advanced Options, to save into a subfolder of the download directory. |
+| `CREATE_CUSTOM_DIRS` | `true` | Let that field create folders that don't exist yet. |
+| `CUSTOM_DIRS_EXCLUDE_REGEX` | `(^\|/)[.@].*$` | Folders left out of the field's suggestions; the default hides names starting with `.` or `@`. Empty hides none. |
+| `DEFAULT_FOLDER` | | Folder the field starts with, relative to the download directory. Requires `CUSTOM_DIRS`. |
+| `DOWNLOAD_DIRS_INDEXABLE` | `false` | Serve browsable listings of the download directories. |
+
+### File naming
+
+Templates use [yt-dlp's output template syntax](https://github.com/yt-dlp/yt-dlp/blob/master/README.md#output-template). How MeTube applies them is explained in [Output templates](https://github.com/alexta69/metube/wiki/Output-templates).
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `OUTPUT_TEMPLATE` | `%(title)s.%(ext)s` | Filename for downloads. |
+| `OUTPUT_TEMPLATE_PLAYLIST` | `%(playlist_title)s/%(title)s.%(ext)s` | Filename for items added from a playlist. Empty means `OUTPUT_TEMPLATE`. |
+| `OUTPUT_TEMPLATE_CHANNEL` | `%(channel)s/%(title)s.%(ext)s` | Filename for items added from a channel. Empty means `OUTPUT_TEMPLATE`. |
+| `OUTPUT_TEMPLATE_CHAPTER` | `%(title)s - %(section_number)02d - %(section_title)s.%(ext)s` | Default filename for each chapter when **Split by chapters** is on. |
+
+### yt-dlp
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `YTDL_OPTIONS` | `{}` | Options for every download, as a JSON object — see [yt-dlp options](#yt-dlp-options). |
+| `YTDL_OPTIONS_FILE` | | Path to a JSON file of such options. Reloaded when it changes; wins over `YTDL_OPTIONS` for the same key. |
+| `YTDL_OPTIONS_PRESETS` | `{}` | Named option bundles, picked per download in the UI. |
+| `YTDL_OPTIONS_PRESETS_FILE` | | Path to a JSON file of presets. Reloaded when it changes; wins over `YTDL_OPTIONS_PRESETS` for the same name. |
+| `ALLOW_YTDL_OPTIONS_OVERRIDES` | `false` | Show a field for per-download yt-dlp options in the UI. Trusted users only: it allows running commands in the container. |
+| `YTDL_NIGHTLY_UPDATE_TIME` | | Use [nightly yt-dlp builds](https://github.com/yt-dlp/yt-dlp-nightly-builds), upgrading and restarting daily at this time (`HH:MM`, 24-hour). |
+
+### Web server and network
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `HOST` | `0.0.0.0` | Address to listen on. The default is every IPv4 interface; `*` (or empty) adds IPv6; `::` is IPv6 only. |
+| `PORT` | `8081` | Port to listen on. |
+| `URL_PREFIX` | `/` | Base path, for serving MeTube under a subpath of a [reverse proxy](https://github.com/alexta69/metube/wiki/Reverse-proxy-configurations). |
+| `HTTPS` | `false` | Serve HTTPS directly, using `CERTFILE` and `KEYFILE`. |
+| `CERTFILE` / `KEYFILE` | | Paths to the HTTPS certificate and key. |
+| `PUBLIC_HOST_URL` | `download/` | Base URL for the links to completed files. The default is relative to MeTube itself; set a full URL if the files are served from elsewhere. |
+| `PUBLIC_HOST_AUDIO_URL` | `audio_download/` | The same, for audio downloads. |
+| `CORS_ALLOWED_ORIGINS` | | Comma-separated origins allowed to call MeTube from other sites, as [browser extensions and bookmarklets](https://github.com/alexta69/metube/wiki/Sending-links-to-MeTube) do. `*` allows any site, so prefer naming them. |
+| `ALLOW_PRIVATE_ADDRESSES` | `false` | Allow URLs on private and internal addresses, turning off SSRF protection. Needed for Fake-IP proxy clients, not for ordinary proxies — [details](https://github.com/alexta69/metube/wiki/Troubleshooting-FAQ#refusing-to-fetch-internal-host-proxies-and-vpns). |
+| `ROBOTS_TXT` | | Path to a `robots.txt` file to serve, mounted into the container. |
+
+## yt-dlp options
+
+yt-dlp options are JSON objects keyed by yt-dlp's [API option names](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/YoutubeDL.py#L224), which differ from its command-line flags ([converter](https://github.com/yt-dlp/yt-dlp/blob/master/devscripts/cli_to_api.py)). They apply at three levels, and for an option set at more than one, the more specific level wins:
+
+1. **Global** — `YTDL_OPTIONS` and `YTDL_OPTIONS_FILE`, for every download.
+2. **Presets** — `YTDL_OPTIONS_PRESETS` and `YTDL_OPTIONS_PRESETS_FILE`, picked per download under **Advanced Options**.
+3. **Overrides** — typed into the UI for a single download, when `ALLOW_YTDL_OPTIONS_OVERRIDES` is on.
+
+```yaml
+environment:
+  - 'YTDL_OPTIONS={"writesubtitles": true, "subtitleslangs": ["en", "de"], "updatetime": false}'
+```
+
+The [yt-dlp options guide](https://github.com/alexta69/metube/wiki/yt-dlp-options) covers presets, overrides and option files in detail, and the [YTDL_OPTIONS Cookbook](https://github.com/alexta69/metube/wiki/YTDL_OPTIONS-Cookbook) has ready-made recipes.
+
+## Guides
+
+The [wiki](https://github.com/alexta69/metube/wiki) covers everything beyond the reference above:
+
+* [Subscriptions](https://github.com/alexta69/metube/wiki/Subscriptions) — download new uploads from channels and playlists automatically.
+* [yt-dlp options](https://github.com/alexta69/metube/wiki/yt-dlp-options) and the [YTDL_OPTIONS Cookbook](https://github.com/alexta69/metube/wiki/YTDL_OPTIONS-Cookbook) — notifications, embedded metadata, subtitles and more.
+* [Output templates](https://github.com/alexta69/metube/wiki/Output-templates) and the [OUTPUT_TEMPLATE Cookbook](https://github.com/alexta69/metube/wiki/OUTPUT_TEMPLATE-Cookbook) — how files are named and sorted into folders.
+* [Using browser cookies](https://github.com/alexta69/metube/wiki/Using-browser-cookies) — for private, age-restricted and "confirm you're not a bot" videos.
+* [Sending links to MeTube](https://github.com/alexta69/metube/wiki/Sending-links-to-MeTube) — browser extensions, bookmarklets, iOS, Android and Windows apps, Raycast.
+* [HTTPS and reverse proxies](https://github.com/alexta69/metube/wiki/Reverse-proxy-configurations) — NGINX, Apache, Caddy and swag examples, and adding authentication.
+* [Hardware-accelerated transcoding](https://github.com/alexta69/metube/wiki/Hardware-accelerated-transcoding) — re-encode downloads on an Intel or AMD GPU.
+* [yt-dlp plugins](https://github.com/alexta69/metube/wiki/yt-dlp-plugins) — extend yt-dlp, e.g. to accept links from Invidious or Piped.
+* [Troubleshooting FAQ](https://github.com/alexta69/metube/wiki/Troubleshooting-FAQ) — common problems and how to diagnose them.
+
+## Keeping yt-dlp up to date
+
+Sites change constantly, and yt-dlp keeps up with frequent releases. A new MeTube image is published automatically for every yt-dlp stable release, so keep your container updated — [watchtower](https://github.com/nicholas-fedor/watchtower) can do it for you. To follow yt-dlp's nightly builds instead, set `YTDL_NIGHTLY_UPDATE_TIME`.
+
+## Troubleshooting and support
+
+MeTube is only a UI for yt-dlp, so most download failures are yt-dlp's. Reproduce them with yt-dlp inside the container, and once a set of options works there, carry it over to `YTDL_OPTIONS`:
+
+```bash
+docker exec -ti metube sh
+cd /downloads
+yt-dlp <url>
+```
+
+The [Troubleshooting FAQ](https://github.com/alexta69/metube/wiki/Troubleshooting-FAQ) covers common problems. Ask questions in [Discussions](https://github.com/alexta69/metube/discussions/categories/q-a); [issues](https://github.com/alexta69/metube/issues) are for bugs in MeTube itself.
+
+## Scope and contributing
+
+MeTube's scope is deliberately narrow: it downloads well, and stops once the file is written. Tagging and library organization belong to dedicated tools — point [beets](https://beets.io) (headless, scriptable), [MusicBrainz Picard](https://picard.musicbrainz.org) (GUI, acoustic fingerprinting) or [Lidarr](https://lidarr.audio) (full library manager) at your `AUDIO_DOWNLOAD_DIR`.
+
+Feature requests that fit this scope are welcome, and so are pull requests — for a change that isn't obvious, start a discussion first. [CONTRIBUTING.md](https://github.com/alexta69/metube/blob/master/CONTRIBUTING.md) has the scope policy and how to build and run MeTube locally.
