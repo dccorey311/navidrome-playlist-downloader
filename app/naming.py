@@ -155,7 +155,8 @@ def _shorten(text: str, limit: int) -> str:
 def file_stem(name: SongName) -> str:
     """``Artist - Song`` as one safe path component, without an extension."""
     artist = strip_featuring(name.artist) or name.artist
-    title = strip_featuring(name.title) or name.title
+    # Taking "(feat. X)" out of the middle leaves two spaces.
+    title = _text(strip_featuring(name.title)) or name.title
     # Shorten the artist first, so a long credit cannot push the song out.
     stem = f'{_shorten(artist, _MAX_NAME_BYTES // 2)} - {title}'
     stem = sanitize_filename(unicodedata.normalize('NFC', stem))
