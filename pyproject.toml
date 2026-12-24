@@ -29,3 +29,11 @@ asyncio_mode = "auto"
 testpaths = ["app/tests"]
 pythonpath = [".", "app"]
 addopts = "-v"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+# MeTube's code keeps its own style, so later fixes from it merge cleanly.
+[tool.ruff.lint]
+select = ["E9", "F"]

@@ -1,0 +1,58 @@
+# Lint and test every push. On the default branch, then build the image and
+# push it to GHCR; on other branches, build it and only try it out.
+name: Build image
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+  # Called by update-yt-dlp.yml: a push made with GITHUB_TOKEN starts nothing.
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to build
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/dccorey311/navidrome-playlist-downloader
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Enable pnpm
+        run: npm install -g corepack && corepack enable
+      - name: Install frontend dependencies
+        working-directory: ui
+        run: pnpm install --frozen-lockfile
+      - name: Lint the frontend
+        working-directory: ui
+        run: pnpm run lint
+      - name: Test the frontend
+        working-directory: ui
+        run: pnpm exec ng test --watch=false
+        env:
+          CI: true
+      - name: Build the frontend
+        working-directory: ui
+        run: pnpm run build
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - uses: astral-sh/setup-uv@v7
+      - name: Install backend dependencies
+        run: uv sync --frozen --python 3.14
+      - name: Lint the backend
+        run: uv run ruff check
+      - name: Test the backend
+        run: uv run pytest -q
