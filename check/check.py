@@ -93,6 +93,12 @@ with sync_playwright() as pw:
     def _(): assert slow and max(slow)<1.5,max(slow); return len(slow),round(max(slow),2)
     @check('no console errors')
     def _(): assert not [c for c in cons if '400' not in c],cons
+    @check('first click on My playlists after idling')
+    def _():
+        r=[]
+        for idle in (10,45,100):
+            tab('Import playlist'); page.wait_for_timeout(idle*1000); t=time.time(); page.click('nav >> text=My playlists'); page.wait_for_selector('text=Morning'); r.append((idle,round(time.time()-t,2)))
+        return r
     tab('My playlists'); page.wait_for_timeout(800); page.screenshot(path='shots/desktop-playlists.png')
     ph=br.new_context(viewport=dict(width=375,height=812),storage_state=ctx.storage_state()); page=ph.new_page(); page.set_default_timeout(15000)
     @check('phone width, no sideways scroll')
