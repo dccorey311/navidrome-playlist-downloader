@@ -16,6 +16,7 @@ import logging
 import math
 import re
 import signal
+import stat
 import sys
 import types
 from typing import Any, Optional
@@ -140,6 +141,34 @@ _MP_CTX = (
     if sys.platform.startswith("linux") and "fork" in multiprocessing.get_all_start_methods()
     else multiprocessing.get_context()
 )
+
+
+def _release_inherited_sockets():
+    """Let go of the server's sockets in a process forked from it.
+
+    A fork holds a copy of every open connection, and the queue manager, forked
+    at the first download, lives as long as the server. While a copy exists,
+    closing an idle connection never reaches the browser, which then sends its
+    next request into it and waits forever. The numbers are pointed at /dev/null
+    instead of closed, so that a leftover socket object can't close a file
+    opened later under the same number.
+    """
+    null = os.open(os.devnull, os.O_RDWR)
+    try:
+        for name in os.listdir('/proc/self/fd'):
+            fd = int(name)
+            try:
+                if fd > 2 and stat.S_ISSOCK(os.fstat(fd).st_mode):
+                    os.dup2(null, fd, inheritable=False)
+            except OSError:
+                pass  # the descriptor of the listing itself, already gone
+    finally:
+        os.close(null)
+
+
+if sys.platform.startswith('linux'):
+    # At the fork itself: multiprocessing opens connections of its own right after it.
+    os.register_at_fork(after_in_child=_release_inherited_sockets)
 
 # Grace period between SIGINT (lets yt-dlp/ffmpeg finalize the partial file,
 # e.g. when cancelling a livestream) and SIGKILL escalation.
