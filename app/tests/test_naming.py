@@ -29,6 +29,7 @@ def stem(**info):
      "Daft Punk - One More Time"),
     ({"artists": ["Daft Punk", "Pharrell Williams", "Nile Rodgers"], "track": "Get Lucky"},
      "Daft Punk - Get Lucky"),
+    ({"artist": "Justice", "track": "Hurricane (feat. SZA) [From GTAVI]"}, "Justice - Hurricane [From GTAVI]"),
     ({"artist": "Calvin Harris feat. Rihanna", "track": "This Is What You Came For (feat. Rihanna)"},
      "Calvin Harris - This Is What You Came For"),
     ({"artists": ["Tyler, The Creator"], "track": "EARFQUAKE"}, "Tyler, The Creator - EARFQUAKE"),
