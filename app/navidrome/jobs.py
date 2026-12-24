@@ -146,14 +146,7 @@ class ImportRunner:
             job.source = ref.source.value
             job.touch()
             playlist = await self.providers(ref.source).fetch(ref, self.max_tracks)
-            log.info(
-                "playlist fetched",
-                extra={
-                    "source": ref.source.value,
-                    "playlist_id": ref.playlist_id,
-                    "tracks": len(playlist.tracks),
-                },
-            )
+            log.info("Read a %s playlist: %d songs", ref.source.value, len(playlist.tracks))
             self._apply_limit(job, playlist)
             await self._match_all(job, playlist.tracks, creds)
             job.state = JobState.DONE

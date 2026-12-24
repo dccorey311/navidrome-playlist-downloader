@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 import yt_dlp
+from feeds import closing_ydl
 
 from navidrome.normalize import (
     clean_channel_name,
@@ -55,11 +56,16 @@ def _base_options() -> dict[str, Any]:
     }
 
 
-def ytdlp_extract(url: str, extra: dict[str, Any]) -> dict[str, Any]:
+def ytdlp_extract(
+    url: str, extra: dict[str, Any], *, cookiefile: str | None = None
+) -> dict[str, Any]:
     """Run yt-dlp metadata extraction (``download=False``). Blocking; call in a thread."""
-
+    options = {**_base_options(), **extra}
+    if cookiefile:
+        options["cookiefile"] = cookiefile
     try:
-        with yt_dlp.YoutubeDL({**_base_options(), **extra}) as ydl:
+        # Not ``with YoutubeDL``: that would write the cookies file back.
+        with closing_ydl(yt_dlp.YoutubeDL(options)) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.YoutubeDLError as exc:
         raise ProviderError(

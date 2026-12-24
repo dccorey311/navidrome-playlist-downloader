@@ -21,6 +21,10 @@ from watchfiles import awatch
 import bg_tasks
 from ytdl import DownloadQueueNotifier, DownloadQueue, Download
 from feeds import browse_playlist
+from navidrome import server as navidrome_server
+from navidrome.config import get_settings
+from navidrome.security import GATE, MAX_BODY_BYTES, login_guard, session_cookie
+from navidrome.sessions import SessionStore
 from yt_dlp.version import __version__ as yt_dlp_version
 
 log = logging.getLogger('main')
@@ -452,17 +456,20 @@ def _socketio_origin_allowed(origin, environ):
     return False
 
 
-app = web.Application(middlewares=[cross_origin_guard, state_dir_guard])
+app = web.Application(
+    middlewares=[cross_origin_guard, login_guard, state_dir_guard], client_max_size=MAX_BODY_BYTES)
 _cors_origins = [o.strip() for o in config.CORS_ALLOWED_ORIGINS.split(',') if o.strip()] if config.CORS_ALLOWED_ORIGINS else []
-if '*' in _cors_origins and len(_cors_origins) > 1:
-    log.warning(
-        "CORS_ALLOWED_ORIGINS mixes '*' with named origins %s. '*' wins, and credentialed "
-        "cross-origin requests stay disabled for every origin in the list. Remove '*' if you "
-        "need a bookmarklet to reach an authenticated instance.",
-        [o for o in _cors_origins if o != '*'])
 sio = socketio.AsyncServer(cors_allowed_origins=_socketio_origin_allowed)
 sio.attach(app, socketio_path=config.URL_PREFIX + 'socket.io')
 routes = web.RouteTableDef()
+
+# Holds the logins of the whole app, not only of the importer.
+navidrome_settings = get_settings()
+navidrome_importer = navidrome_server.Importer(
+    settings=navidrome_settings,
+    sessions=SessionStore(navidrome_settings.session_ttl_minutes * 60),
+    cookiefile=lambda: config.YTDL_OPTIONS.get('cookiefile'),
+)
 
 
 def _strip_timestamp(url: str) -> str:
@@ -823,8 +830,42 @@ async def _emit_connect_finish(sid):
         options_update = await loop.run_in_executor(None, get_options_update_time)
         await sio.emit('ytdl_options_changed', serializer.encode(options_update), to=sid)
 
+# The sockets opened by each login, closed when it ends.
+_session_sockets: dict[str, set[str]] = {}
+
+
+async def _close_socket(sid):
+    eio_sid = sio.manager.eio_sid_from_sid(sid, '/')
+    await sio.disconnect(sid)
+    if eio_sid is not None:
+        await sio.eio.disconnect(eio_sid)
+
+
+def _close_session_sockets(session):
+    for sid in _session_sockets.pop(session.id, ()):
+        bg_tasks.create_task(_close_socket(sid), name=f"close_socket_{sid}")
+
+
+navidrome_importer.sessions.on_end = _close_session_sockets
+
+
+@sio.event
+async def disconnect(sid, reason=None):
+    for session_id, sids in list(_session_sockets.items()):
+        sids.discard(sid)
+        if not sids:
+            del _session_sockets[session_id]
+
+
 @sio.event
 async def connect(sid, environ):
+    # login_guard has refused requests without a session, but a client can ask
+    # to connect again over a transport it opened before logging out.
+    request = environ['aiohttp.request']
+    session = request.app[GATE].sessions.get(session_cookie(request), touch=False)
+    if session is None:
+        raise socketio.exceptions.ConnectionRefusedError('Please log in again.')
+    _session_sockets.setdefault(session.id, set()).add(sid)
     log.info(f"Client connected: {sid}")
     # Gather + serialize on the event loop: ``dqueue.get()`` iterates the queue
     # dicts and the encoder reads ``DownloadInfo`` objects the progress hooks
@@ -867,6 +908,8 @@ async def version(request):
         "version": os.getenv("METUBE_VERSION", "dev")
     })
 
+_public_handlers = [index, robots]
+
 if config.URL_PREFIX != '/':
     @routes.get('/')
     async def index_redirect_root(request):
@@ -875,6 +918,13 @@ if config.URL_PREFIX != '/':
     @routes.get(config.URL_PREFIX[:-1])
     async def index_redirect_dir(request):
         return web.HTTPFound(config.URL_PREFIX)
+
+    _public_handlers += [index_redirect_root, index_redirect_dir]
+
+# Before the static routes: the UI's one takes every path under the prefix.
+navidrome_server.attach(
+    app, navidrome_importer, prefix=config.URL_PREFIX, public_handlers=_public_handlers,
+    public_files=Path(config.BASE_DIR, 'ui/dist/metube/browser'))
 
 routes.static(config.URL_PREFIX + 'download/', config.DOWNLOAD_DIR, show_index=config.DOWNLOAD_DIRS_INDEXABLE)
 routes.static(config.URL_PREFIX + 'audio_download/', config.AUDIO_DOWNLOAD_DIR, show_index=config.DOWNLOAD_DIRS_INDEXABLE)
@@ -886,68 +936,14 @@ except ValueError as e:
         raise RuntimeError('Could not find the frontend UI static assets. Please run `node_modules/.bin/ng build` inside the ui folder') from e
     raise e
 
-# https://github.com/aio-libs/aiohttp/pull/4615 waiting for release
-# @routes.options(config.URL_PREFIX + 'add')
-async def add_cors(request):
-    return web.Response(text=serializer.encode({"status": "ok"}))
-
-app.router.add_route('OPTIONS', config.URL_PREFIX + 'add', add_cors)
-app.router.add_route('OPTIONS', config.URL_PREFIX + 'browse', add_cors)
-app.router.add_route('OPTIONS', config.URL_PREFIX + 'cancel-add', add_cors)
-app.router.add_route('OPTIONS', config.URL_PREFIX + 'retry', add_cors)
-app.router.add_route('OPTIONS', config.URL_PREFIX + 'upload-cookies', add_cors)
-app.router.add_route('OPTIONS', config.URL_PREFIX + 'delete-cookies', add_cors)
-
-async def on_prepare(request, response):
-    origin = request.headers.get('Origin')
-    if not origin or not _cors_origins:
-        return
-
-    # Naming an origin in CORS_ALLOWED_ORIGINS is a deliberate trust grant, so
-    # such an origin may send credentials: the cookie or Authorization header
-    # that a reverse proxy in front of MeTube checks. Without this a bookmarklet
-    # cannot reach an authenticated instance at all (issue #155).
-    #
-    # The '*' wildcard is emphatically not such a grant — it matches origins the
-    # operator never enumerated, including every site the user happens to visit.
-    # Echoing the origin back (which we must do, since '*' is illegal alongside
-    # credentials) and allowing credentials would let any page drive the user's
-    # instance with the user's own session. So the wildcard keeps exactly the
-    # uncredentialed behaviour it has always had, and a wildcard anywhere in the
-    # list disables credentials for every origin in it.
-    #
-    # Derived here rather than held in a second module global so the wildcard
-    # test and the membership test can never disagree about the same list.
-    wildcard = '*' in _cors_origins
-    trusted = not wildcard and origin in _cors_origins
-    if not (wildcard or trusted):
-        return
-
-    response.headers['Access-Control-Allow-Origin'] = origin
-    # Authorization rides on the same grant: allowing it under the wildcard
-    # would let an arbitrary page attempt credentials against an instance it
-    # can already reach, from inside the victim's network.
-    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization' if trusted else 'Content-Type'
-    if trusted:
-        response.headers['Access-Control-Allow-Credentials'] = 'true'
-
-    # The response now differs per Origin, so a shared cache must not hand one
-    # origin's Allow-Origin to another.
-    vary = response.headers.get('Vary')
-    if not vary:
-        response.headers['Vary'] = 'Origin'
-    elif 'origin' not in (v.strip().lower() for v in vary.split(',')):
-        response.headers['Vary'] = f'{vary}, Origin'
-
-app.on_response_prepare.append(on_prepare)
-
-
 async def download_headers(request, response):
     # A response hook, not middleware: a FileResponse picks its Content-Type
     # only as it is prepared.
     if not request.path.startswith((config.URL_PREFIX + 'download/', config.URL_PREFIX + 'audio_download/')):
         return
     response.headers['X-Content-Type-Options'] = 'nosniff'
+    # In place of the app's own policy, which would keep a video from playing.
+    response.headers.popall('Content-Security-Policy', None)
     if response.status != 304:
         if _sandbox_download(response.content_type):
             response.headers['Content-Security-Policy'] = 'sandbox'

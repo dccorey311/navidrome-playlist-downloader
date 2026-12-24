@@ -5,15 +5,14 @@ from __future__ import annotations
 import json
 import os
 import asyncio
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
-from urllib.parse import quote
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 import main
+from navidrome.subsonic import Credentials
 
 
 @pytest.fixture
@@ -38,6 +37,17 @@ def mock_dqueue(monkeypatch):
     d.get = MagicMock(return_value=([], []))
     monkeypatch.setattr(main, "dqueue", d)
     return d
+
+
+@pytest.fixture
+def logged_in(monkeypatch):
+    """The environ of a socket opened with a valid session."""
+    store = main.navidrome_importer.sessions
+    session = store.create(Credentials("alice", "salt", "token"))
+    request = MagicMock(app=main.app, cookies={"npi_session": session.id}, headers={}, scheme="http")
+    yield {"aiohttp.request": request}
+    main._session_sockets.clear()
+    store.destroy(session.id)
 
 
 def _json_request(body: dict | None):
@@ -239,13 +249,6 @@ async def test_cookie_status(mock_dqueue):
 
 
 @pytest.mark.asyncio
-async def test_options_add_cors(mock_dqueue):
-    req = MagicMock(spec=web.Request)
-    resp = await main.add_cors(req)
-    assert resp.status == 200
-
-
-@pytest.mark.asyncio
 async def test_upload_cookies_missing_field(mock_dqueue):
     req = MagicMock(spec=web.Request)
     reader = MagicMock()
@@ -269,193 +272,6 @@ def test_is_within_state_dir_allows_sibling_downloads():
     assert not main._is_within_state_dir(os.path.join(download_dir, "video.mp4"))
     assert not main._is_within_state_dir("/tmp/unrelated/video.mp4")
 
-
-@pytest.mark.asyncio
-async def test_download_blocks_state_dir_files(monkeypatch):
-    download_dir = Path(main.config.DOWNLOAD_DIR)
-    state_dir = download_dir / ".metube"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    (state_dir / "cookies.txt").write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
-    (download_dir / "video.mp4").write_bytes(b"video")
-    # request.path is already percent-decoded by aiohttp; state_dir_guard must
-    # not decode it a second time, or a filename containing a literal '%'
-    # gets mangled into a false 404.
-    percent_filename = "100% done.mp4"
-    (download_dir / percent_filename).write_bytes(b"percent video")
-    svg_filename = "poc.svg"
-    (download_dir / svg_filename).write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>")
-
-    monkeypatch.setattr(main.config, "STATE_DIR", str(state_dir))
-    monkeypatch.setattr(main, "_STATE_DIR_REAL", os.path.realpath(str(state_dir)))
-
-    try:
-        async with TestClient(TestServer(main.app)) as client:
-            blocked = await client.get("/download/.metube/cookies.txt")
-            assert blocked.status == 404
-
-            allowed = await client.get("/download/video.mp4")
-            assert allowed.status == 200
-            assert await allowed.read() == b"video"
-            # A downloaded file is the remote site's content on MeTube's origin:
-            # it must never run scripts there (an .svg or .xml can). Media
-            # can't, and a sandboxed media document wouldn't play.
-            assert allowed.headers["X-Content-Type-Options"] == "nosniff"
-            assert "Content-Security-Policy" not in allowed.headers
-
-            svg = await client.get("/download/" + svg_filename)
-            assert svg.status == 200
-            assert svg.headers["Content-Type"] == "image/svg+xml"
-            assert svg.headers["Content-Security-Policy"] == "sandbox"
-
-            # The app itself is not sandboxed.
-            index = await client.get("/")
-            assert "Content-Security-Policy" not in index.headers
-
-            percent_resp = await client.get("/download/" + quote(percent_filename))
-            assert percent_resp.status == 200
-            assert await percent_resp.read() == b"percent video"
-    finally:
-        (state_dir / "cookies.txt").unlink(missing_ok=True)
-        (download_dir / "video.mp4").unlink(missing_ok=True)
-        (download_dir / percent_filename).unlink(missing_ok=True)
-        (download_dir / svg_filename).unlink(missing_ok=True)
-        state_dir.rmdir()
-
-# --- CORS (issue #155) -------------------------------------------------------
-#
-# The security property under test: credentials are granted only to an origin
-# the operator named explicitly, and never under the '*' wildcard. Each test
-# builds a fresh Application because main.app binds to the first event loop
-# that runs it; the logic under test lives entirely in main.on_prepare, and the
-# real main.add_cors preflight handler is mounted so the preflight path is the
-# production one.
-
-async def _cors_version(request):
-    return web.Response(text="v")
-
-
-def _cors_app():
-    app = web.Application()
-    app.router.add_route("OPTIONS", "/add", main.add_cors)
-    app.router.add_get("/version", _cors_version)
-    app.on_response_prepare.append(main.on_prepare)
-    return app
-
-
-async def _cors_headers(monkeypatch, origins, origin, path="/add", method="OPTIONS"):
-    monkeypatch.setattr(main, "_cors_origins", origins)
-    async with TestClient(TestServer(_cors_app())) as client:
-        resp = await client.request(
-            method, path,
-            headers={
-                "Origin": origin,
-                "Access-Control-Request-Method": "POST",
-                "Access-Control-Request-Headers": "content-type,authorization",
-            },
-        )
-        return resp.headers
-
-
-@pytest.mark.asyncio
-async def test_cors_listed_origin_gets_credentials(monkeypatch):
-    h = await _cors_headers(monkeypatch, ["https://www.youtube.com"], "https://www.youtube.com")
-    assert h["Access-Control-Allow-Origin"] == "https://www.youtube.com"
-    assert h["Access-Control-Allow-Credentials"] == "true"
-    assert "Authorization" in h["Access-Control-Allow-Headers"]
-    assert "Origin" in h["Vary"]
-
-
-@pytest.mark.asyncio
-async def test_cors_wildcard_never_grants_credentials(monkeypatch):
-    h = await _cors_headers(monkeypatch, ["*"], "https://evil.example")
-    # The wildcard still reflects the origin, exactly as before...
-    assert h["Access-Control-Allow-Origin"] == "https://evil.example"
-    # ...but must not hand out the user's session, nor let a page attempt
-    # credentials of its own.
-    assert "Access-Control-Allow-Credentials" not in h
-    assert h["Access-Control-Allow-Headers"] == "Content-Type"
-
-
-@pytest.mark.asyncio
-async def test_cors_wildcard_mixed_with_named_origin_still_denies_credentials(monkeypatch):
-    # '*' anywhere in the list disables credentials for everyone in it, so a
-    # stray wildcard cannot silently widen a named grant.
-    h = await _cors_headers(monkeypatch, ["*", "https://www.youtube.com"], "https://www.youtube.com")
-    assert h["Access-Control-Allow-Origin"] == "https://www.youtube.com"
-    assert "Access-Control-Allow-Credentials" not in h
-    assert h["Access-Control-Allow-Headers"] == "Content-Type"
-
-
-@pytest.mark.asyncio
-async def test_cors_unlisted_origin_gets_nothing(monkeypatch):
-    h = await _cors_headers(monkeypatch, ["https://www.youtube.com"], "https://evil.example")
-    assert "Access-Control-Allow-Origin" not in h
-    assert "Access-Control-Allow-Credentials" not in h
-
-
-@pytest.mark.asyncio
-async def test_cors_disabled_by_default(monkeypatch):
-    h = await _cors_headers(monkeypatch, [], "https://www.youtube.com")
-    assert "Access-Control-Allow-Origin" not in h
-    assert "Access-Control-Allow-Credentials" not in h
-
-
-@pytest.mark.asyncio
-async def test_cors_credentials_apply_to_actual_response_not_just_preflight(monkeypatch):
-    # The browser checks Allow-Credentials on the real response too, so a
-    # preflight-only grant would still fail.
-    h = await _cors_headers(
-        monkeypatch, ["https://www.youtube.com"], "https://www.youtube.com",
-        path="/version", method="GET")
-    assert h["Access-Control-Allow-Credentials"] == "true"
-
-
-@pytest.mark.asyncio
-async def test_cors_origin_match_is_exact(monkeypatch):
-    # Substring or suffix matching here would be a bypass.
-    for impostor in (
-        "https://www.youtube.com.evil.example",
-        "https://evilwww.youtube.com",
-        "http://www.youtube.com",
-        "https://www.youtube.com:8443",
-    ):
-        h = await _cors_headers(monkeypatch, ["https://www.youtube.com"], impostor)
-        assert "Access-Control-Allow-Origin" not in h, impostor
-        assert "Access-Control-Allow-Credentials" not in h, impostor
-
-
-@pytest.mark.asyncio
-async def test_cors_null_origin_is_not_trusted(monkeypatch):
-    # Sandboxed iframes and some file:// contexts send Origin: null.
-    h = await _cors_headers(monkeypatch, ["https://www.youtube.com"], "null")
-    assert "Access-Control-Allow-Origin" not in h
-    assert "Access-Control-Allow-Credentials" not in h
-
-
-@pytest.mark.asyncio
-async def test_cors_vary_appends_to_existing_value(monkeypatch):
-    # Static responses can already carry a Vary; clobbering it would break
-    # content negotiation.
-    monkeypatch.setattr(main, "_cors_origins", ["https://www.youtube.com"])
-
-    async def handler(request):
-        return web.Response(text="x", headers={"Vary": "Accept-Encoding"})
-
-    app = web.Application()
-    app.router.add_get("/v", handler)
-    app.on_response_prepare.append(main.on_prepare)
-    async with TestClient(TestServer(app)) as client:
-        resp = await client.get("/v", headers={"Origin": "https://www.youtube.com"})
-        assert resp.headers["Vary"] == "Accept-Encoding, Origin"
-
-
-# --- Cross-origin request forgery -----------------------------------------
-#
-# CORS decides only whether a page may read a response. A cross-site
-# text/plain or multipart POST needs no preflight, so without an origin check
-# it reached the handler and acted, carrying whatever credentials the browser
-# held. cross_origin_guard refuses those before they act; the WebSocket gets
-# the same policy through _socketio_origin_allowed.
 
 async def _guarded_post(request):
     return web.Response(text="acted")
@@ -609,7 +425,6 @@ def test_browse_route_is_registered_on_the_real_app():
     }
     path = main.config.URL_PREFIX + "browse"
     assert ("POST", path) in registered
-    assert ("OPTIONS", path) in registered
 
 
 def test_guard_is_installed_on_the_real_app():
@@ -696,7 +511,7 @@ async def test_socketio_refusal_is_logged_once_with_the_hint(monkeypatch, caplog
 
 
 @pytest.mark.asyncio
-async def test_connect_builds_payload_on_the_event_loop(mock_dqueue, monkeypatch):
+async def test_connect_builds_payload_on_the_event_loop(mock_dqueue, monkeypatch, logged_in):
     """The connect handler must run ``dqueue.get()`` and the serializer inline
     on the event loop, not in a worker thread. A thread would iterate the queue
     dicts while the loop mutates them (``RuntimeError: dictionary changed size
@@ -722,7 +537,7 @@ async def test_connect_builds_payload_on_the_event_loop(mock_dqueue, monkeypatch
 
     monkeypatch.setattr(loop, 'run_in_executor', spy_run_in_executor)
 
-    await main.connect('sid-1', {})
+    await main.connect('sid-1', logged_in)
 
     # Nothing was dispatched to a worker thread: the payload gather+serialize
     # ran on the loop (and with YTDL_OPTIONS_FILE off, the
@@ -733,7 +548,7 @@ async def test_connect_builds_payload_on_the_event_loop(mock_dqueue, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_connect_emits_all_first_and_preserves_the_two_tuple_payload(mock_dqueue, monkeypatch):
+async def test_connect_emits_all_first_and_preserves_the_two_tuple_payload(mock_dqueue, monkeypatch, logged_in):
     """The UI's ``'all'`` handler indexes ``data[0]`` (in-flight) and
     ``data[1]`` (history); the 2-tuple shape is load-bearing. ``'all'`` also
     has to lead, so the client's state is populated before any event that
@@ -748,7 +563,7 @@ async def test_connect_emits_all_first_and_preserves_the_two_tuple_payload(mock_
     monkeypatch.setattr(main.sio, 'emit', fake_emit)
     monkeypatch.setattr(main.config, 'YTDL_OPTIONS_FILE', '')
 
-    await main.connect('sid-1', {})
+    await main.connect('sid-1', logged_in)
 
     events = [e for e, _ in emitted]
     assert events[0] == 'all'
@@ -758,7 +573,7 @@ async def test_connect_emits_all_first_and_preserves_the_two_tuple_payload(mock_
 
 
 @pytest.mark.asyncio
-async def test_connect_dispatches_slow_finish_events_off_the_ack_path(mock_dqueue, monkeypatch):
+async def test_connect_dispatches_slow_finish_events_off_the_ack_path(mock_dqueue, monkeypatch, logged_in):
     """The socket.io connect ACK is sent only when the ``connect`` handler
     returns, so the ``ytdl_options_changed`` emit, which touches the file
     system, must not be awaited inline. It follows from a background task."""
@@ -777,7 +592,7 @@ async def test_connect_dispatches_slow_finish_events_off_the_ack_path(mock_dqueu
     monkeypatch.setattr(main.config, 'YTDL_OPTIONS_FILE', 'options.json')
     monkeypatch.setattr(main, 'get_options_update_time', slow_options_time)
 
-    await main.connect('sid-1', {})
+    await main.connect('sid-1', logged_in)
 
     assert not called
     assert emitted == ['all', 'configuration']

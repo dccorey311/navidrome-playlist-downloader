@@ -6,6 +6,8 @@ import os
 import tempfile
 from pathlib import Path
 
+import pytest
+
 
 def _ensure_test_env() -> None:
     if os.environ.get("METUBE_TEST_ENV_READY"):
@@ -30,3 +32,8 @@ def _ensure_test_env() -> None:
 
 
 _ensure_test_env()
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"

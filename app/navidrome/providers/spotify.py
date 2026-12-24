@@ -53,6 +53,6 @@ class SpotifyProvider:
                 self._http, ref.canonical_url, SPOTIFY_HOSTS, user_agent=CRAWLER_UA
             )
         except (httpx.HTTPError, UrlError):
-            log.info("spotify track count unavailable", extra={"playlist_id": ref.playlist_id})
+            log.info("Spotify did not say how many tracks the playlist has")
             return None
         return parse_song_count(body) if resp.status_code == 200 else None

@@ -1,15 +1,22 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import yt_dlp
 
 from navidrome.providers.base import ProviderError
 from navidrome.providers.spotify import SpotifyProvider
 from navidrome.providers.spotify_parse import parse_embed_page, parse_song_count
-from navidrome.providers.youtube import YouTubeProvider, entry_to_track, needs_full_extraction
+from navidrome.providers.youtube import (
+    YouTubeProvider,
+    entry_to_track,
+    needs_full_extraction,
+    ytdlp_extract,
+)
 from navidrome.urls import PlaylistRef, Source
 
 SP_ID = "37i9dQZF1DXcBWIGoYBM5M"
@@ -208,3 +215,28 @@ async def test_youtube_provider_empty() -> None:
         await YouTubeProvider(lambda u, o: {"entries": []}).fetch(
             PlaylistRef(Source.YOUTUBE, "PLx"), 500
         )
+
+
+def test_youtube_is_read_with_the_uploaded_cookies_and_never_writes_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cookies = tmp_path / "cookies.txt"
+    text = (
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t4102444800\tSID\tvalue\n"
+    )
+    cookies.write_text(text)
+    sent = []
+
+    def extract_info(self: yt_dlp.YoutubeDL, url: str, download: bool) -> dict:
+        assert download is False
+        sent.append(self.cookiejar.get_cookie_header(url))
+        return {"id": "x"}
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", extract_info)
+    url = "https://www.youtube.com/playlist?list=PL1"
+    before = cookies.stat().st_mtime_ns
+    ytdlp_extract(url, {}, cookiefile=str(cookies))
+    ytdlp_extract(url, {})
+    assert sent == ["SID=value", None]
+    assert cookies.read_text() == text and cookies.stat().st_mtime_ns == before

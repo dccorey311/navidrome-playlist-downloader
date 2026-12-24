@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator
+import re
 from dataclasses import dataclass
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response
-from fastapi.responses import StreamingResponse
+from aiohttp import web
 from pydantic import BaseModel, Field, StringConstraints
 
 from navidrome.config import Settings
 from navidrome.jobs import ImportJob, ImportRunner, JobState
-from navidrome.security import client_ip
+from navidrome.security import (
+    SESSION,
+    ApiError,
+    client_ip,
+    delete_session_cookie,
+    session_cookie,
+    set_session_cookie,
+)
 from navidrome.sessions import LoginRateLimiter, Session, SessionStore
 from navidrome.subsonic import (
     ERROR_NOT_AUTHORIZED,
@@ -27,14 +33,12 @@ from navidrome.subsonic import (
 )
 
 log = logging.getLogger(__name__)
-router = APIRouter(prefix="/api")
 
 ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 SongId = Annotated[str, StringConstraints(pattern=ID_PATTERN)]
 PlaylistName = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
 ]
-PathId = Annotated[str, Path(pattern=ID_PATTERN)]
 SSE_KEEPALIVE_S = 15.0
 
 
@@ -46,37 +50,26 @@ class Services:
     subsonic: SubsonicClient
     runner: ImportRunner
 
-    @property
-    def cookie_name(self) -> str:
-        return "__Host-npi_session" if self.settings.cookie_secure else "npi_session"
+
+SERVICES = web.AppKey("services", Services)
 
 
-def services(request: Request) -> Services:
-    return request.app.state.services  # type: ignore[no-any-return]
+def _path_id(request: web.Request, name: str) -> str:
+    value = request.match_info[name]
+    if not re.fullmatch(ID_PATTERN, value):
+        raise ApiError(422, f"Invalid input ({name}).")
+    return value
 
 
-Svc = Annotated[Services, Depends(services)]
-
-
-def current_session(request: Request, svc: Svc) -> Session:
-    session = svc.sessions.get(request.cookies.get(svc.cookie_name))
-    if session is None:
-        raise HTTPException(401, "Your session has expired. Please log in again.")
-    request.state.session = session
-    return session
-
-
-def csrf_session(
-    session: Annotated[Session, Depends(current_session)],
-    x_csrf_token: Annotated[str | None, Header()] = None,
-) -> Session:
-    if not session.check_csrf(x_csrf_token):
-        raise HTTPException(403, "Security token missing or invalid. Reload the page.")
-    return session
-
-
-ReadSession = Annotated[Session, Depends(current_session)]
-WriteSession = Annotated[Session, Depends(csrf_session)]
+async def _body[T: BaseModel](request: web.Request, model: type[T]) -> T:
+    # Only JSON: another site's page can send a form, but not JSON, without asking first.
+    if request.content_type != "application/json":
+        raise ApiError(422, "Invalid input.")
+    try:
+        data = await request.json()
+    except ValueError as exc:
+        raise ApiError(422, "Invalid input.") from exc
+    return model.model_validate(data)
 
 
 # --- auth -------------------------------------------------------------------------------
@@ -87,15 +80,15 @@ class LoginBody(BaseModel):
     password: Annotated[str, StringConstraints(min_length=1, max_length=512)]
 
 
-@router.get("/session")
-async def get_session(request: Request, svc: Svc) -> dict[str, Any]:
-    session = svc.sessions.get(request.cookies.get(svc.cookie_name))
+async def get_session(request: web.Request) -> web.Response:
+    svc = request.app[SERVICES]
+    session = svc.sessions.get(session_cookie(request))
     if session is None:
-        return {"authenticated": False}
-    return _session_info(session, svc)
+        return web.json_response({"authenticated": False})
+    return web.json_response(_session_info(session, svc))
 
 
-def _session_info(session: Session, svc: Svc) -> dict[str, Any]:
+def _session_info(session: Session, svc: Services) -> dict[str, Any]:
     return {
         "authenticated": True,
         "username": session.creds.username,
@@ -105,16 +98,17 @@ def _session_info(session: Session, svc: Svc) -> dict[str, Any]:
     }
 
 
-@router.post("/login")
-async def login(body: LoginBody, request: Request, response: Response, svc: Svc) -> dict[str, Any]:
-    # JSON-only (enforced by FastAPI) + SameSite=Strict cookies protect this from login CSRF.
+async def login(request: web.Request) -> web.Response:
+    # JSON-only + SameSite=Strict cookies protect this from login CSRF.
+    svc = request.app[SERVICES]
+    body = await _body(request, LoginBody)
     ip = client_ip(request, svc.settings.trusted_proxy_header)
     wait = svc.limiter.retry_after(ip)
     if wait:
-        raise HTTPException(
+        raise ApiError(
             429,
             f"Too many failed logins. Try again in {wait // 60 + 1} minutes.",
-            headers={"Retry-After": str(wait)},
+            {"Retry-After": str(wait)},
         )
     salt, token = make_token(body.password)
     creds = Credentials(username=body.username, salt=salt, token=token)
@@ -123,37 +117,25 @@ async def login(body: LoginBody, request: Request, response: Response, svc: Svc)
     except SubsonicError as exc:
         if exc.code == ERROR_WRONG_CREDENTIALS:
             svc.limiter.record_failure(ip)
-            log.info("login failed", extra={"ip": ip})
-            raise HTTPException(401, "Wrong username or password.") from exc
+            log.info("Login failed from %s", ip)
+            raise ApiError(401, "Wrong username or password.") from exc
         raise
     svc.limiter.record_success(ip)
-    old = request.cookies.get(svc.cookie_name)
+    old = session_cookie(request)
     if old:
         svc.sessions.destroy(old)
     session = svc.sessions.create(creds)
-    response.set_cookie(
-        svc.cookie_name,
-        session.id,
-        httponly=True,
-        secure=svc.settings.cookie_secure,
-        samesite="strict",
-        path="/",
-    )
-    log.info("login ok", extra={"ip": ip})
-    return _session_info(session, svc)
+    response = web.json_response(_session_info(session, svc))
+    set_session_cookie(request, response, session)
+    log.info("Login from %s", ip)
+    return response
 
 
-@router.post("/logout")
-async def logout(session: WriteSession, response: Response, svc: Svc) -> dict[str, bool]:
-    svc.sessions.destroy(session.id)
-    response.delete_cookie(
-        svc.cookie_name,
-        path="/",
-        secure=svc.settings.cookie_secure,
-        httponly=True,
-        samesite="strict",
-    )
-    return {"ok": True}
+async def logout(request: web.Request) -> web.Response:
+    request.app[SERVICES].sessions.destroy(request[SESSION].id)
+    response = web.json_response({"ok": True})
+    delete_session_cookie(request, response)
+    return response
 
 
 # --- import -----------------------------------------------------------------------------
@@ -170,59 +152,58 @@ class CreateBody(BaseModel):
     append_to: SongId | None = None
 
 
-def _job(session: Session, job_id: str) -> ImportJob:
-    job = session.jobs.get(job_id)
+def _job(request: web.Request) -> ImportJob:
+    """The import named in the path, among the session's own."""
+    job = request[SESSION].jobs.get(_path_id(request, "job_id"))
     if job is None:
-        raise HTTPException(404, "That import is no longer available. Start it again.")
+        raise ApiError(404, "That import is no longer available. Start it again.")
     return job
 
 
-@router.post("/import")
-async def start_import(body: ImportBody, session: WriteSession, svc: Svc) -> dict[str, Any]:
+async def start_import(request: web.Request) -> web.Response:
+    svc, session = request.app[SERVICES], request[SESSION]
+    body = await _body(request, ImportBody)
     job = svc.runner.start(body.url, session.creds)
     session.add_job(job)
-    return job.progress()
+    return web.json_response(job.progress())
 
 
-@router.get("/import/{job_id}")
-async def get_import(job_id: PathId, session: ReadSession) -> dict[str, Any]:
-    return _job(session, job_id).to_public()
+async def get_import(request: web.Request) -> web.Response:
+    return web.json_response(_job(request).to_public())
 
 
-@router.get("/import/{job_id}/events")
-async def import_events(job_id: PathId, request: Request, session: ReadSession) -> Response:
-    job = _job(session, job_id)
-
-    async def stream() -> AsyncIterator[str]:
-        version = -1
-        while not await request.is_disconnected():
-            await job.wait_for_change(version, SSE_KEEPALIVE_S)
-            if job.version == version:
-                yield ": keepalive\n\n"
-                continue
-            version = job.version
-            yield f"data: {json.dumps(job.progress())}\n\n"
-            if job.finished:
-                return
-
-    return StreamingResponse(
-        stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+async def import_events(request: web.Request) -> web.StreamResponse:
+    job = _job(request)
+    response = web.StreamResponse(
+        headers={
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
     )
+    await response.prepare(request)
+    version = -1
+    # Writing to a page that has gone raises ConnectionResetError, which aiohttp handles.
+    while not job.finished or job.version != version:
+        await job.wait_for_change(version, SSE_KEEPALIVE_S)
+        if job.version == version:
+            await response.write(b": keepalive\n\n")
+            continue
+        version = job.version
+        await response.write(f"data: {json.dumps(job.progress())}\n\n".encode())
+    return response
 
 
-@router.post("/import/{job_id}/create")
-async def create_from_import(
-    job_id: PathId, body: CreateBody, session: WriteSession, svc: Svc
-) -> dict[str, Any]:
-    job = _job(session, job_id)
+async def create_from_import(request: web.Request) -> web.Response:
+    svc, session = request.app[SERVICES], request[SESSION]
+    job = _job(request)
+    body = await _body(request, CreateBody)
     if job.state is not JobState.DONE:
-        raise HTTPException(409, "The import hasn't finished yet.")
+        raise ApiError(409, "The import hasn't finished yet.")
     if not set(body.song_ids) <= job.candidate_ids():
-        raise HTTPException(400, "Some selected songs aren't part of this import.")
+        raise ApiError(400, "Some selected songs aren't part of this import.")
     if len(body.song_ids) > svc.settings.max_playlist_tracks:
-        raise HTTPException(400, "Too many songs selected.")
+        raise ApiError(400, "Too many songs selected.")
 
     creds = session.creds
     if body.append_to:
@@ -240,20 +221,24 @@ async def create_from_import(
             await svc.subsonic.update_playlist(creds, playlist_id, public=True)
         name = body.name
     log.info(
-        "playlist written", extra={"tracks": len(body.song_ids), "append": bool(body.append_to)}
+        "%s a playlist with %d songs",
+        "Appended to" if body.append_to else "Created",
+        len(body.song_ids),
     )
-    return {
-        "id": playlist_id,
-        "name": name,
-        "added": len(body.song_ids),
-        "url": _web_url(svc, playlist_id),
-    }
+    return web.json_response(
+        {
+            "id": playlist_id,
+            "name": name,
+            "added": len(body.song_ids),
+            "url": _web_url(svc, playlist_id),
+        }
+    )
 
 
 async def _find_newest_by_name(svc: Services, creds: Credentials, name: str) -> str:
     mine = [p for p in await _own_playlists(svc, creds) if p.get("name") == name]
     if not mine:
-        raise HTTPException(502, "Navidrome didn't confirm the new playlist.")
+        raise ApiError(502, "Navidrome didn't confirm the new playlist.")
     newest = max(mine, key=lambda p: str(p.get("created") or ""))
     return str(newest["id"])
 
@@ -278,11 +263,11 @@ async def _owned_playlist(svc: Services, creds: Credentials, playlist_id: str) -
         playlist = await svc.subsonic.get_playlist(creds, playlist_id)
     except SubsonicError as exc:
         if exc.code in (ERROR_NOT_FOUND, ERROR_NOT_AUTHORIZED):
-            raise HTTPException(404, "Playlist not found.") from exc
+            raise ApiError(404, "Playlist not found.") from exc
         raise
     if not _is_owner(playlist, creds):
         # Other users' public playlists are readable in Navidrome, but never exposed here.
-        raise HTTPException(404, "Playlist not found.")
+        raise ApiError(404, "Playlist not found.")
     return playlist
 
 
@@ -299,32 +284,35 @@ def _summary(playlist: dict[str, Any], svc: Services) -> dict[str, Any]:
     }
 
 
-@router.get("/playlists")
-async def list_playlists(session: ReadSession, svc: Svc) -> dict[str, Any]:
-    playlists = await _own_playlists(svc, session.creds)
+async def list_playlists(request: web.Request) -> web.Response:
+    svc = request.app[SERVICES]
+    playlists = await _own_playlists(svc, request[SESSION].creds)
     items = [_summary(p, svc) for p in playlists]
     items.sort(key=lambda p: p["name"].casefold())
-    return {"playlists": items}
+    return web.json_response({"playlists": items})
 
 
-@router.get("/playlists/{playlist_id}")
-async def get_playlist(playlist_id: PathId, session: ReadSession, svc: Svc) -> dict[str, Any]:
-    playlist = await _owned_playlist(svc, session.creds, playlist_id)
+async def _requested_playlist(request: web.Request) -> dict[str, Any]:
+    """The playlist named in the path, if the user owns it."""
+    svc, session = request.app[SERVICES], request[SESSION]
+    return await _owned_playlist(svc, session.creds, _path_id(request, "playlist_id"))
+
+
+async def get_playlist(request: web.Request) -> web.Response:
+    playlist = await _requested_playlist(request)
     entries = [e for e in playlist.get("entry") or [] if isinstance(e, dict)]
-    return {
-        **_summary(playlist, svc),
-        "tracks": [
-            {
-                "index": i,
-                "id": str(e.get("id")),
-                "title": str(e.get("title") or ""),
-                "artist": str(e.get("artist") or ""),
-                "album": str(e.get("album") or ""),
-                "duration_s": int(e.get("duration") or 0),
-            }
-            for i, e in enumerate(entries)
-        ],
-    }
+    tracks = [
+        {
+            "index": i,
+            "id": str(e.get("id")),
+            "title": str(e.get("title") or ""),
+            "artist": str(e.get("artist") or ""),
+            "album": str(e.get("album") or ""),
+            "duration_s": int(e.get("duration") or 0),
+        }
+        for i, e in enumerate(entries)
+    ]
+    return web.json_response({**_summary(playlist, request.app[SERVICES]), "tracks": tracks})
 
 
 class UpdateBody(BaseModel):
@@ -332,15 +320,14 @@ class UpdateBody(BaseModel):
     public: bool | None = None
 
 
-@router.patch("/playlists/{playlist_id}")
-async def update_playlist(
-    playlist_id: PathId, body: UpdateBody, session: WriteSession, svc: Svc
-) -> dict[str, bool]:
-    await _owned_playlist(svc, session.creds, playlist_id)
+async def update_playlist(request: web.Request) -> web.Response:
+    svc, session = request.app[SERVICES], request[SESSION]
+    body = await _body(request, UpdateBody)
+    playlist_id = str((await _requested_playlist(request))["id"])
     await svc.subsonic.update_playlist(
         session.creds, playlist_id, name=body.name, public=body.public
     )
-    return {"ok": True}
+    return web.json_response({"ok": True})
 
 
 class EntryRef(BaseModel):
@@ -356,37 +343,56 @@ def _entry_ids(playlist: dict[str, Any]) -> list[str]:
     return [str(e.get("id")) for e in playlist.get("entry") or [] if isinstance(e, dict)]
 
 
-@router.post("/playlists/{playlist_id}/remove")
-async def remove_tracks(
-    playlist_id: PathId, body: RemoveBody, session: WriteSession, svc: Svc
-) -> dict[str, int]:
-    current = _entry_ids(await _owned_playlist(svc, session.creds, playlist_id))
+async def remove_tracks(request: web.Request) -> web.Response:
+    svc, session = request.app[SERVICES], request[SESSION]
+    body = await _body(request, RemoveBody)
+    playlist = await _requested_playlist(request)
+    playlist_id, current = str(playlist["id"]), _entry_ids(playlist)
     for ref in body.entries:
         if ref.index >= len(current) or current[ref.index] != ref.id:
-            raise HTTPException(409, "The playlist changed meanwhile. Reload and try again.")
+            raise ApiError(409, "The playlist changed meanwhile. Reload and try again.")
     indexes = sorted({ref.index for ref in body.entries})
     await svc.subsonic.update_playlist(session.creds, playlist_id, remove_indexes=indexes)
-    return {"removed": len(indexes)}
+    return web.json_response({"removed": len(indexes)})
 
 
 class ReorderBody(BaseModel):
     song_ids: list[SongId] = Field(max_length=10_000)
 
 
-@router.put("/playlists/{playlist_id}/tracks")
-async def reorder_tracks(
-    playlist_id: PathId, body: ReorderBody, session: WriteSession, svc: Svc
-) -> dict[str, bool]:
-    current = _entry_ids(await _owned_playlist(svc, session.creds, playlist_id))
+async def reorder_tracks(request: web.Request) -> web.Response:
+    svc, session = request.app[SERVICES], request[SESSION]
+    body = await _body(request, ReorderBody)
+    playlist = await _requested_playlist(request)
+    playlist_id, current = str(playlist["id"]), _entry_ids(playlist)
     if sorted(current) != sorted(body.song_ids):
-        raise HTTPException(409, "The playlist changed meanwhile. Reload and try again.")
+        raise ApiError(409, "The playlist changed meanwhile. Reload and try again.")
     # Navidrome's createPlaylist with playlistId replaces the song list in the given order.
     await svc.subsonic.create_playlist(session.creds, body.song_ids, playlist_id=playlist_id)
-    return {"ok": True}
+    return web.json_response({"ok": True})
 
 
-@router.delete("/playlists/{playlist_id}")
-async def delete_playlist(playlist_id: PathId, session: WriteSession, svc: Svc) -> dict[str, bool]:
-    await _owned_playlist(svc, session.creds, playlist_id)
+async def delete_playlist(request: web.Request) -> web.Response:
+    svc, session = request.app[SERVICES], request[SESSION]
+    playlist_id = str((await _requested_playlist(request))["id"])
     await svc.subsonic.delete_playlist(session.creds, playlist_id)
-    return {"ok": True}
+    return web.json_response({"ok": True})
+
+
+def add_routes(app: web.Application, prefix: str) -> None:
+    get, post = app.router.add_get, app.router.add_post
+    get(prefix + "/session", get_session)
+    post(prefix + "/login", login)
+    post(prefix + "/logout", logout)
+
+    post(prefix + "/import", start_import)
+    get(prefix + "/import/{job_id}", get_import)
+    get(prefix + "/import/{job_id}/events", import_events)
+    post(prefix + "/import/{job_id}/create", create_from_import)
+
+    get(prefix + "/playlists", list_playlists)
+    get(prefix + "/playlists/{playlist_id}", get_playlist)
+    app.router.add_patch(prefix + "/playlists/{playlist_id}", update_playlist)
+    app.router.add_delete(prefix + "/playlists/{playlist_id}", delete_playlist)
+    post(prefix + "/playlists/{playlist_id}/remove", remove_tracks)
+    app.router.add_put(prefix + "/playlists/{playlist_id}/tracks", reorder_tracks)

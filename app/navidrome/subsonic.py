@@ -139,7 +139,7 @@ class SubsonicClient:
                     resp = await self._http.get(url, params=fields)
             except httpx.TransportError as exc:
                 last_exc = exc
-                log.warning("navidrome transport error", extra={"endpoint": endpoint})
+                log.warning("Could not reach Navidrome (%s)", endpoint)
                 # A write may have been applied if the request got out; only retry it
                 # when the connection itself failed.
                 if post and not isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout):
@@ -234,7 +234,7 @@ def _parse(resp: httpx.Response, endpoint: str) -> dict[str, Any]:
     try:
         payload = resp.json()
     except ValueError as exc:
-        log.warning("navidrome returned non-JSON", extra={"endpoint": endpoint})
+        log.warning("Navidrome returned something other than JSON (%s)", endpoint)
         raise NavidromeUnavailable("Unexpected response from Navidrome") from exc
     body = payload.get("subsonic-response") if isinstance(payload, dict) else None
     if not isinstance(body, dict):

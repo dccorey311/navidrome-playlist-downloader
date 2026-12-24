@@ -48,6 +48,8 @@ class SessionStore:
         self._ttl = ttl_seconds
         self._clock = clock
         self._sessions: dict[str, Session] = {}
+        # Called with every session that ends: logged out, expired or refused by Navidrome.
+        self.on_end: Callable[[Session], None] | None = None
 
     def create(self, creds: Credentials) -> Session:
         session = Session(
@@ -59,7 +61,8 @@ class SessionStore:
         self._sessions[session.id] = session
         return session
 
-    def get(self, session_id: str | None) -> Session | None:
+    def get(self, session_id: str | None, *, touch: bool = True) -> Session | None:
+        """The live session with this ID. Unless *touch* is off, this counts as using it."""
         if not session_id:
             return None
         session = self._sessions.get(session_id)
@@ -69,13 +72,16 @@ class SessionStore:
         if now - session.last_seen > self._ttl:
             self.destroy(session_id)
             return None
-        session.last_seen = now
+        if touch:
+            session.last_seen = now
         return session
 
     def destroy(self, session_id: str) -> None:
         session = self._sessions.pop(session_id, None)
         if session is not None:
             session.close()
+            if self.on_end is not None:
+                self.on_end(session)
 
     def purge_expired(self) -> int:
         now = self._clock()
