@@ -2,9 +2,9 @@ import { inject, Injectable } from '@angular/core';
 import { CookieService } from 'ngx-cookie-service';
 
 /**
- * The UI's remembered form choices and view state, kept in localStorage.
+ * What the lists remember (collapsed, sort order), kept in localStorage.
  *
- * These used to be cookies, which the browser attaches to every request to
+ * MeTube's settings used to be cookies, which the browser attaches to every request to
  * MeTube, each file download included. Together they ran to a couple of
  * dozen values, two of them JSON (the per-type selections and the custom
  * yt-dlp options), and a long enough set pushed the request headers past the
