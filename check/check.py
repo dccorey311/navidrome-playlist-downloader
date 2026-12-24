@@ -78,15 +78,15 @@ with sync_playwright() as pw:
         assert r.value.status==200; return r.value.json()
     @check('YouTube playlist: Download missing')
     def _():
-        tab('Import playlist'); page.fill('input[name=url]','https://music.youtube.com/playlist?list=OLAK5uy_mz6eafmqdRHSaR4IwG0ll6J6rgv0_ZpGw'); page.click('app-import-tab >> text=Match'); page.wait_for_selector('.track',timeout=60000)
+        tab('Import playlist'); page.fill('input[name=url]','https://music.youtube.com/playlist?list=OLAK5uy_mz6eafmqdRHSaR4IwG0ll6J6rgv0_ZpGw'); page.click('app-import-tab button:text-is("Match")'); page.wait_for_selector('.track',timeout=60000)
         assert page.locator('.track.matched').count()==1; b=page.locator('app-import-tab button:has-text("Download missing")'); t=b.inner_text(); assert '(4)' in t,t; n=len(mp3s()); b.click(); page.wait_for_selector('text=being added to the Download tab'); time.sleep(12); settle(1); f=mp3s(); return t,len(f)-n,f
     @check('Check again after the library has a song')
     def _():
-        urllib.request.urlopen(urllib.request.Request('http://localhost:4533/_add',json.dumps(dict(title='Digital Love',artist='Daft Punk',duration=302)).encode(),{'Content-Type':'application/json'})); page.click('text=Check again >> nth=0'); page.wait_for_selector('text=1 more song is in the library now.'); assert page.locator('.track.matched').count()==2
+        urllib.request.urlopen(urllib.request.Request('http://localhost:4533/_add',json.dumps(dict(title='Digital Love',artist='Daft Punk',duration=302)).encode(),{'Content-Type':'application/json'})); page.click('app-import-tab button:has-text("Check again") >> nth=0'); page.wait_for_selector('text=1 more song is in the library now.'); assert page.locator('.track.matched').count()==2
     page.screenshot(path='shots/desktop-import-youtube.png',full_page=True)
     @check('Spotify playlist: search, then download')
     def _():
-        page.click('app-import-tab >> text=Start over'); page.fill('input[name=url]','https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M'); page.click('app-import-tab >> text=Match'); page.wait_for_selector('text=/Download missing \\(\\d/',timeout=60000); n=set(mp3s())
+        page.click('app-import-tab button:has-text("Start over")'); page.fill('input[name=url]','https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M'); page.click('app-import-tab button:text-is("Match")'); page.wait_for_selector('text=/Download missing \\(\\d/',timeout=60000); n=set(mp3s())
         page.click('app-import-tab button:has-text("Download missing")'); page.wait_for_selector('text=On YouTube:',timeout=150000); s=page.inner_text('text=On YouTube:'); page.screenshot(path='shots/desktop-import-spotify.png',full_page=True); q=hist(); assert not q['queue']; assert set(mp3s())==n
         page.click('app-import-tab button:has-text("Download selected")'); page.wait_for_selector('text=being added to the Download tab'); time.sleep(15); settle(1); new=sorted(set(mp3s())-n); assert new; return s,[(f,probe(f)) for f in new]
     @check('server answers quickly while downloading')
