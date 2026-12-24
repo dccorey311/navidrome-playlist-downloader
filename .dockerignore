@@ -1,4 +1,8 @@
 .git
+.github
 .venv
 ui/.angular
+ui/dist
 ui/node_modules
+app/tests
+**/__pycache__

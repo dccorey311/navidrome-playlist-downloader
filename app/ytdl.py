@@ -121,7 +121,7 @@ class _ExtractYtdlLogger(_DownloadYtdlLogger):
                     'again, remove it from the archive file set in YTDL_OPTIONS.')
         if self.errors:
             return self.errors[-1]
-        return 'yt-dlp returned nothing for this URL; see the MeTube log for its output.'
+        return 'yt-dlp returned nothing for this URL; see the server log for its output.'
 
 
 # Python 3.14 switches the default multiprocessing start method on Linux
@@ -1774,7 +1774,7 @@ class DownloadQueue:
             if not _is_within_directory(real_base_directory, dldirectory):
                 return None, {'status': 'error', 'msg': f'Folder "{folder}" must resolve inside the base download directory "{real_base_directory}"'}
             if _is_state_path(os.path.realpath(self.config.STATE_DIR), (real_base_directory,), dldirectory):
-                return None, {'status': 'error', 'msg': f'Folder "{folder}" is inside MeTube\'s state directory and cannot be used for downloads'}
+                return None, {'status': 'error', 'msg': f'Folder "{folder}" is inside the app\'s state directory and cannot be used for downloads'}
         else:
             dldirectory = base_directory
         return dldirectory, None

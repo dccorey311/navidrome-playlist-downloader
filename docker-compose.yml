@@ -1,47 +1,27 @@
-# Portainer stack: Stacks > Add stack > Repository (or Web editor), then set the
-# environment variables from .env.example in the stack's "Environment variables" section.
-# The image is built by GitHub Actions (.github/workflows/image.yml) and pulled from GHCR,
-# so Portainer never has to build anything. To build locally instead:
-#   docker build -t ghcr.io/dccorey311/navidrome-playlist-importer:latest .
+# Playlist Downloader, for Portainer: Stacks > Add stack, then set the variables from
+# .env.example under "Environment variables". GitHub Actions builds the image and
+# Portainer only pulls it.
 services:
-  playlist-importer:
-    image: ghcr.io/dccorey311/navidrome-playlist-importer:${IMAGE_TAG:-latest}
+  metube:
+    image: ghcr.io/dccorey311/navidrome-playlist-downloader:${IMAGE_TAG:-latest}
     pull_policy: always
-    container_name: playlist-importer
     restart: unless-stopped
+    ports:
+      - "8081:8081"
     environment:
+      UID: 3000
+      GID: 3000
       NAVIDROME_URL: ${NAVIDROME_URL:-http://navidrome:4533}
       NAVIDROME_PUBLIC_URL: ${NAVIDROME_PUBLIC_URL:-}
       SESSION_TTL_MINUTES: ${SESSION_TTL_MINUTES:-120}
       MATCH_AUTO_TICK_THRESHOLD: ${MATCH_AUTO_TICK_THRESHOLD:-0.85}
       MAX_PLAYLIST_TRACKS: ${MAX_PLAYLIST_TRACKS:-500}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      TRUSTED_PROXY_HEADER: ${TRUSTED_PROXY_HEADER:-CF-Connecting-IP}
-      COOKIE_SECURE: ${COOKIE_SECURE:-true}
-      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-*}
-    # No host port: reachable only on the Navidrome network (e.g. by cloudflared).
-    expose:
-      - "8000"
+      # No colon: left empty, it stays empty.
+      TRUSTED_PROXY_HEADER: ${TRUSTED_PROXY_HEADER-CF-Connecting-IP}
+    volumes:
+      - /mnt/toolshed/storage/userdata/musiclibrary/Review:/downloads
     networks:
       - navidrome
-    read_only: true
-    tmpfs:
-      - /tmp:size=64m,mode=1777
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 512M
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).status == 200 else 1)"]
-      interval: 30s
-      timeout: 5s
-      start_period: 10s
-      retries: 3
 
 networks:
   navidrome:

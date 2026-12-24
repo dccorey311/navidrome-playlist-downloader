@@ -63,3 +63,53 @@ jobs:
         run: uv run ruff check
       - name: Test the backend
         run: uv run pytest -q
+
+  image:
+    needs: [frontend, backend]
+    runs-on: ubuntu-latest
+    env:
+      RELEASE: ${{ github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: Name the version
+        run: echo "VERSION=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v4
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+          build-args: VERSION=${{ env.VERSION }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ env.VERSION }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+      - name: Try it out
+        run: |
+          mkdir -p downloads
+          docker run -d --name app -e UID=3000 -e GID=3000 -p 8081:8081 \
+            -v "$PWD/downloads:/downloads" "$IMAGE:$VERSION"
+          for _ in $(seq 60); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' app)
+            [ "$status" = healthy ] && break
+            sleep 1
+          done
+          docker logs app
+          [ "$status" = healthy ]
+          curl -fsS localhost:8081/ | grep -q '<title>Playlist Downloader</title>'
+          [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:8081/history)" = 401 ]
+          [ "$(sudo stat -c %u:%g downloads/.metube)" = 3000:3000 ]
+          docker exec app ffprobe -version | head -n 1
+          docker exec app sh -c 'grep -lz bgutil-pot /proc/[0-9]*/cmdline' | grep -q proc
+      - name: Push to GHCR
+        if: env.RELEASE == 'true'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE:latest"
