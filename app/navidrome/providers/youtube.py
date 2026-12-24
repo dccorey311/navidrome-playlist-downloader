@@ -9,15 +9,15 @@ from typing import Any
 
 import yt_dlp
 
-from app.normalize import (
+from navidrome.normalize import (
     clean_channel_name,
     clean_youtube_title,
     normalize_artist,
     split_artist_title,
     split_artists,
 )
-from app.providers.base import ProviderError, SourcePlaylist, SourceTrack
-from app.urls import PlaylistRef
+from navidrome.providers.base import ProviderError, SourcePlaylist, SourceTrack
+from navidrome.urls import PlaylistRef
 
 log = logging.getLogger(__name__)
 
@@ -81,7 +81,7 @@ def needs_full_extraction(entry: dict[str, Any]) -> bool:
     return split_artist_title(clean_youtube_title(title)) is None
 
 
-def _orient(split: tuple[str, str], channel: str) -> tuple[str, str]:
+def orient_split(split: tuple[str, str], channel: str) -> tuple[str, str]:
     """Return ``(artist, title)``; swaps "Title - Artist" when only the right side names
     the uploading channel."""
     left, right = split
@@ -107,7 +107,7 @@ def entry_to_track(entry: dict[str, Any]) -> SourceTrack | None:
     if not artists:
         split = None if channel.lower().endswith(" - topic") else split_artist_title(title)
         if split:
-            artist_part, title = _orient(split, clean_channel_name(channel))
+            artist_part, title = orient_split(split, clean_channel_name(channel))
             title = clean_youtube_title(title)
             parts = split_artists(artist_part)
             artists = parts[1:] or parts

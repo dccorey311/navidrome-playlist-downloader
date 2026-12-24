@@ -12,7 +12,7 @@ from enum import StrEnum
 
 from rapidfuzz import fuzz
 
-from app.normalize import (
+from navidrome.normalize import (
     normalize_artist,
     normalize_title,
     normalize_title_bare,
@@ -21,8 +21,8 @@ from app.normalize import (
     split_artists,
     version_flags,
 )
-from app.providers.base import SourceTrack
-from app.subsonic import Song
+from navidrome.providers.base import SourceTrack
+from navidrome.subsonic import Song
 
 UNCERTAIN_FLOOR = 0.60
 TOP_N = 3

@@ -6,11 +6,11 @@ from typing import Any
 import httpx
 import pytest
 
-from app.providers.base import ProviderError
-from app.providers.spotify import SpotifyProvider
-from app.providers.spotify_parse import parse_embed_page, parse_song_count
-from app.providers.youtube import YouTubeProvider, entry_to_track, needs_full_extraction
-from app.urls import PlaylistRef, Source
+from navidrome.providers.base import ProviderError
+from navidrome.providers.spotify import SpotifyProvider
+from navidrome.providers.spotify_parse import parse_embed_page, parse_song_count
+from navidrome.providers.youtube import YouTubeProvider, entry_to_track, needs_full_extraction
+from navidrome.urls import PlaylistRef, Source
 
 SP_ID = "37i9dQZF1DXcBWIGoYBM5M"
 

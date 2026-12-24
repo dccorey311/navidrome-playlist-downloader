@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 import httpx
 import pytest
 
-from app.subsonic import (
+from navidrome.subsonic import (
     Credentials,
     NavidromeUnavailable,
     SubsonicClient,

@@ -1,13 +1,11 @@
 """The options of one download request, as a single value.
 
-Everything an /add request or a subscription specifies besides the URL. It
-is built once, where a request is validated (``parse_download_options`` in
-``main``, a subscription's stored settings, a failed row being retried), and
-then handed down whole: through the queue's add path, its recursion into
-playlists and channels, the failed-add record and the retry. Before it, each
-of those took the same twenty-odd parameters positionally, and an option
-added to some of them but not all was silently dropped on the paths that
-missed it.
+This app downloads music one way only, so nobody chooses any of them:
+:meth:`DownloadOptions.fixed` is the single definition of how a song is
+downloaded. Everything that starts a download uses it: /add, /retry, the
+queued and pending items restored at startup, and the Import tab. The other
+values are still understood, because the saved history holds downloads made
+with them.
 """
 
 from __future__ import annotations
@@ -47,6 +45,33 @@ class DownloadOptions:
         object.__setattr__(self, 'ytdl_options_presets', tuple(self.ytdl_options_presets or ()))
         object.__setattr__(self, 'ytdl_options_overrides', dict(self.ytdl_options_overrides or {}))
 
+    @classmethod
+    def fixed(cls, *, playlist_item_limit: int = 0) -> 'DownloadOptions':
+        """The one way this app downloads: a whole song, as the best MP3, tagged."""
+        return cls(
+            download_type='audio',
+            codec='auto',
+            format='mp3',
+            quality='best',
+            audio_tags='with_cover',
+            folder=None,
+            custom_name_prefix='',
+            split_by_chapters=False,
+            sponsorblock=False,
+            clip_start=None,
+            clip_end=None,
+            ytdl_options_presets=(),
+            ytdl_options_overrides={},
+            video_password=None,
+            auto_start=True,
+            playlist_item_limit=playlist_item_limit,
+        )
+
+    def apply_to(self, info) -> None:
+        """Overwrite the options a stored download carries with these."""
+        for name, value in self.download_info_fields().items():
+            setattr(info, name, value)
+
     def replace(self, **changes) -> 'DownloadOptions':
         return dataclasses.replace(self, **changes)
 
@@ -58,12 +83,5 @@ class DownloadOptions:
         """
         values = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
         del values['auto_start']
+        values['ytdl_options_presets'] = list(self.ytdl_options_presets)
         return values
-
-    @classmethod
-    def from_info(cls, info, **changes) -> 'DownloadOptions':
-        """The options a stored download was made with, for a retry."""
-        names = {f.name for f in dataclasses.fields(cls)} - {'auto_start'}
-        values = {name: getattr(info, name) for name in names if hasattr(info, name)}
-        values.update(changes)
-        return cls(**values)

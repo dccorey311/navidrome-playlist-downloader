@@ -16,7 +16,7 @@ import time
 
 import yt_dlp
 
-import subscriptions
+import feeds
 from download_options import DownloadOptions
 from ytdl import (
     Download,
@@ -44,15 +44,9 @@ def dq_env():
         # make validate_url bypass every SSRF check it is asked to run.
         cfg.ALLOW_PRIVATE_ADDRESSES = False
         cfg.YTDL_OPTIONS = {}
-        cfg.YTDL_OPTIONS_PRESETS = {}
-        cfg.CUSTOM_DIRS = True
-        cfg.CREATE_CUSTOM_DIRS = True
+        cfg.DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT = 0
         cfg.CLEAR_COMPLETED_AFTER = 0
         cfg.DELETE_FILE_ON_TRASHCAN = 'false'
-        cfg.OUTPUT_TEMPLATE = "%(title)s.%(ext)s"
-        cfg.OUTPUT_TEMPLATE_CHAPTER = "%(title)s.%(ext)s"
-        cfg.OUTPUT_TEMPLATE_PLAYLIST = ""
-        cfg.OUTPUT_TEMPLATE_CHANNEL = ""
         yield cfg
 
 
@@ -210,7 +204,6 @@ async def test_add_of_an_archived_video_says_it_is_in_the_archive(dq_env):
 
     assert result["status"] == "error"
     assert "download archive" in result["msg"]
-    assert '"download_archive": null' in result["msg"]
     assert not dq.queue.exists("https://www.youtube.com/watch?v=jNQXAC9IVRw")
 
 
@@ -220,7 +213,7 @@ async def test_add_reports_an_error_swallowed_by_ignoreerrors(dq_env):
     returns None instead of raising; the add should report that error."""
     dq = DownloadQueue(dq_env, AsyncMock())
 
-    def fake_extract(self, url, presets=None, overrides=None, logger=None, video_password=None):
+    def fake_extract(self, url, logger=None):
         logger.error("ERROR: [youtube] abc: Private video")
         return None
 
@@ -434,9 +427,8 @@ async def test_add_entry_queues_single_video_without_reextracting(dq_env):
 
 
 @pytest.mark.asyncio
-async def test_retry_restores_playlist_output_context(dq_env):
+async def test_retry_restores_playlist_context(dq_env):
     notifier = AsyncMock()
-    dq_env.OUTPUT_TEMPLATE_PLAYLIST = "%(playlist_title)s/%(title)s.%(ext)s"
     dq = DownloadQueue(dq_env, notifier)
     url = "https://example.com/watch?v=1"
     failed_info = DownloadInfo(
@@ -460,7 +452,7 @@ async def test_retry_restores_playlist_output_context(dq_env):
         chapter_template="",
     )
     failed_info.status = "error"
-    await dq.done.put(Download(None, None, None, None, "best", "any", {}, failed_info))
+    await dq.done.put(Download(None, None, "best", "any", {}, failed_info))
 
     def fake_extract(self, extracted_url, *_args, **_kwargs):
         return {
@@ -477,7 +469,7 @@ async def test_retry_restores_playlist_output_context(dq_env):
 
     assert result["status"] == "ok"
     queued = dq.queue.get(url)
-    assert queued.output_template == "My Playlist/%(title)s.%(ext)s"
+    assert queued.download_dir == dq_env.DOWNLOAD_DIR
     assert queued.info.entry["playlist_index"] == "01"
     assert queued.info.entry["playlist_title"] == "My Playlist"
 
@@ -513,13 +505,12 @@ def _failed_playlist_item(url, **overrides):
 async def test_retry_keeps_playlist_context_through_url_indirection(dq_env):
     # extract_flat=True makes yt-dlp hand back url/url_transparent results
     # unprocessed, so __add_entry recurses into add() a second time. The retry
-    # context has to survive that hop or the item lands in the root directory.
+    # context has to survive that hop or an album track loses its number.
     notifier = AsyncMock()
-    dq_env.OUTPUT_TEMPLATE_PLAYLIST = "%(playlist_title)s/%(title)s.%(ext)s"
     dq = DownloadQueue(dq_env, notifier)
     url = "https://example.com/watch?v=1"
     resolved = "https://example.com/resolved?v=1"
-    await dq.done.put(Download(None, None, None, None, "best", "any", {}, _failed_playlist_item(url)))
+    await dq.done.put(Download(None, None, "best", "any", {}, _failed_playlist_item(url)))
 
     def fake_extract(self, extracted_url, *_args, **_kwargs):
         if extracted_url == url:
@@ -538,124 +529,8 @@ async def test_retry_keeps_playlist_context_through_url_indirection(dq_env):
 
     assert result["status"] == "ok"
     queued = dq.queue.get(resolved)
-    assert queued.output_template == "My Playlist/%(title)s.%(ext)s"
+    assert queued.download_dir == dq_env.DOWNLOAD_DIR
     assert queued.info.entry["playlist_title"] == "My Playlist"
-
-
-@pytest.mark.asyncio
-async def test_retry_reapplies_current_options_gates(dq_env):
-    # The stored options passed parse_download_options when first submitted, but
-    # the configuration can have changed since; retry must not resurrect
-    # overrides or presets the current configuration no longer allows.
-    notifier = AsyncMock()
-    dq_env.ALLOW_YTDL_OPTIONS_OVERRIDES = False
-    dq_env.YTDL_OPTIONS_PRESETS = {"Still There": {"writesubtitles": True}}
-    dq = DownloadQueue(dq_env, notifier)
-    url = "https://example.com/watch?v=1"
-    info = _failed_playlist_item(
-        url,
-        ytdl_options_presets=["Still There", "Removed Preset"],
-        ytdl_options_overrides={"paths": {"home": "/etc"}},
-    )
-    await dq.done.put(Download(None, None, None, None, "best", "any", {}, info))
-
-    def fake_extract(self, extracted_url, *_args, **_kwargs):
-        return {
-            "_type": "video",
-            "id": "vid1",
-            "title": "Test Video",
-            "url": extracted_url,
-            "webpage_url": extracted_url,
-        }
-
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        result = await dq.retry(url)
-
-    assert result["status"] == "ok"
-    queued = dq.queue.get(url)
-    assert queued.info.ytdl_options_overrides == {}
-    assert queued.info.ytdl_options_presets == ["Still There"]
-    assert queued.ytdl_opts.get("paths", {}).get("home") != "/etc"
-
-
-@pytest.mark.asyncio
-async def test_retry_keeps_overrides_while_still_allowed(dq_env):
-    notifier = AsyncMock()
-    dq_env.ALLOW_YTDL_OPTIONS_OVERRIDES = True
-    dq_env.YTDL_OPTIONS_PRESETS = {}
-    dq = DownloadQueue(dq_env, notifier)
-    url = "https://example.com/watch?v=1"
-    info = _failed_playlist_item(url, ytdl_options_overrides={"writesubtitles": True})
-    await dq.done.put(Download(None, None, None, None, "best", "any", {}, info))
-
-    def fake_extract(self, extracted_url, *_args, **_kwargs):
-        return {
-            "_type": "video",
-            "id": "vid1",
-            "title": "Test Video",
-            "url": extracted_url,
-            "webpage_url": extracted_url,
-        }
-
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        result = await dq.retry(url)
-
-    assert result["status"] == "ok"
-    assert dq.queue.get(url).info.ytdl_options_overrides == {"writesubtitles": True}
-
-
-@pytest.mark.asyncio
-async def test_retry_carries_the_sponsorblock_flag(dq_env):
-    notifier = AsyncMock()
-    dq = DownloadQueue(dq_env, notifier)
-    url = "https://example.com/watch?v=1"
-    await dq.done.put(
-        Download(None, None, None, None, "best", "any", {}, _failed_playlist_item(url, sponsorblock=True))
-    )
-
-    def fake_extract(self, extracted_url, *_args, **_kwargs):
-        return {
-            "_type": "video",
-            "id": "vid1",
-            "title": "Test Video",
-            "url": extracted_url,
-            "webpage_url": extracted_url,
-        }
-
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        result = await dq.retry(url)
-
-    assert result["status"] == "ok"
-    assert dq.queue.get(url).info.sponsorblock is True
-
-
-@pytest.mark.asyncio
-async def test_retry_carries_the_audio_tags_choice(dq_env):
-    notifier = AsyncMock()
-    dq = DownloadQueue(dq_env, notifier)
-    url = "https://example.com/watch?v=1"
-    await dq.done.put(
-        Download(None, None, None, None, "best", "any", {}, _failed_playlist_item(url, audio_tags="none"))
-    )
-
-    def fake_extract(self, extracted_url, *_args, **_kwargs):
-        return {
-            "_type": "video",
-            "id": "vid1",
-            "title": "Test Video",
-            "url": extracted_url,
-            "webpage_url": extracted_url,
-        }
-
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        result = await dq.retry(url)
-
-    assert result["status"] == "ok"
-    assert dq.queue.get(url).info.audio_tags == "none"
 
 
 @pytest.mark.asyncio
@@ -715,9 +590,7 @@ async def test_add_entry_duplicate_while_queued_is_skipped(dq_env):
 
 @pytest.mark.asyncio
 async def test_add_entry_reports_unusable_folder_instead_of_succeeding(dq_env):
-    # A subscription marks an entry seen when add_entry succeeds, so a folder
-    # error reported as success lost the video for good (issue #1082).
-    dq_env.CREATE_CUSTOM_DIRS = False
+    # An error reported as success would lose the video (issue #1082).
     dq = DownloadQueue(dq_env, AsyncMock())
     entry = {
         "_type": "video",
@@ -728,39 +601,11 @@ async def test_add_entry_reports_unusable_folder_instead_of_succeeding(dq_env):
     }
 
     with patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        result = await dq.add_entry(entry, DownloadOptions(folder="Missing"))
+        result = await dq.add_entry(entry, DownloadOptions(folder="../Missing"))
 
     assert result["status"] == "error"
     assert "Missing" in result["msg"]
     assert not dq.queue.exists("https://example.com/watch?v=1")
-
-
-@pytest.mark.asyncio
-async def test_playlist_folder_error_is_reported_once(dq_env):
-    dq_env.CUSTOM_DIRS = False
-
-    def fake_extract(self, url, *_args, **_kwargs):
-        return {
-            "_type": "playlist",
-            "id": "PL1",
-            "title": "Playlist",
-            "entries": [
-                {"id": f"vid{i}", "title": f"Video {i}", "url": f"https://example.com/watch?v={i}"}
-                for i in range(3)
-            ],
-        }
-
-    dq = DownloadQueue(dq_env, AsyncMock())
-    with patch("ytdl.validate_url", return_value=None), \
-         patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract):
-        result = await dq.add(
-            "https://example.com/playlist?list=PL1",
-            DownloadOptions(folder="Sub", auto_start=False),
-        )
-
-    assert result["status"] == "error"
-    assert result["msg"].count("CUSTOM_DIRS") == 1
-    assert list(dq.pending.items()) == []
 
 
 def _run_in_process(download):
@@ -771,113 +616,25 @@ def _run_in_process(download):
 
 
 @pytest.mark.asyncio
-async def test_download_into_folder_never_claims_a_finished_file_in_the_root(dq_env):
-    """Issue #1140: with TEMP_DIR left at the download directory, yt-dlp took a
-    same-named file already finished in the root for this run's own output: it
-    skipped the download and moved that file into the requested folder."""
-    import http.server
-    import threading
-
-    body = b"\x00" * 2048
-    downloads: list = []
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            if "Range" not in self.headers:
-                downloads.append(self.path)
-            self.send_response(200)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_args):
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    dq_env.ALLOW_PRIVATE_ADDRESSES = True
-    dq_env.YTDL_OPTIONS = {"quiet": True}
-    root = dq_env.DOWNLOAD_DIR
-    url = f"http://127.0.0.1:{server.server_port}/clip.mp4"
-    entry = {"_type": "video", "id": "clip", "title": "clip", "ext": "mp4", "url": url, "webpage_url": url}
-    try:
-        dq = DownloadQueue(dq_env, AsyncMock())
-        await dq.add_entry(entry, DownloadOptions(auto_start=False))
-        _run_in_process(dq.pending.get(url))
-        assert os.path.exists(os.path.join(root, "clip.mp4"))
-        first_hits = len(downloads)
-
-        os.makedirs(os.path.join(root, "Shows"))
-        dq = DownloadQueue(dq_env, AsyncMock())
-        await dq.add_entry(entry, DownloadOptions(folder="Shows", auto_start=False))
-        second = dq.pending.get(url)
-        assert second.temp_dir == os.path.realpath(os.path.join(root, "Shows"))
-        _run_in_process(second)
-    finally:
-        server.shutdown()
-        server.server_close()
-
-    assert len(downloads) > first_hits
-    assert os.path.exists(os.path.join(root, "clip.mp4"))
-    assert os.path.exists(os.path.join(root, "Shows", "clip.mp4"))
-
-
-@pytest.mark.asyncio
-async def test_dedicated_temp_dir_is_kept(dq_env, tmp_path):
-    dq_env.TEMP_DIR = str(tmp_path / "temp")
-    url = "https://example.com/watch?v=1"
-    os.makedirs(os.path.join(dq_env.DOWNLOAD_DIR, "Shows"))
-    entry = {"_type": "video", "id": "vid1", "title": "Test Video", "url": url, "webpage_url": url}
-    dq = DownloadQueue(dq_env, AsyncMock())
-    await dq.add_entry(entry, DownloadOptions(folder="Shows", auto_start=False))
-    assert dq.pending.get(url).temp_dir == dq_env.TEMP_DIR
-
-
-@pytest.mark.asyncio
 async def test_saved_download_that_cannot_be_restored_is_kept_as_failed(dq_env):
     url = "https://example.com/watch?v=1"
-    os.makedirs(os.path.join(dq_env.DOWNLOAD_DIR, "Shows"))
     first = DownloadQueue(dq_env, AsyncMock())
     entry = {"_type": "video", "id": "vid1", "title": "Test Video", "url": url, "webpage_url": url}
-    await first.add_entry(entry, DownloadOptions(folder="Shows", auto_start=False))
+    await first.add_entry(entry, DownloadOptions(auto_start=False))
     assert first.pending.exists(url)
 
-    # The folder is gone by the next start, and may not be recreated.
-    os.rmdir(os.path.join(dq_env.DOWNLOAD_DIR, "Shows"))
-    dq_env.CREATE_CUSTOM_DIRS = False
     notifier = AsyncMock()
     second = DownloadQueue(dq_env, notifier)
-    await second._DownloadQueue__import_pending()
+    unusable = (None, {"status": "error", "msg": "Download folder is unusable"})
+    with patch.object(DownloadQueue, "_DownloadQueue__calc_download_path", return_value=unusable):
+        await second._DownloadQueue__import_pending()
 
     assert not second.pending.exists(url)
     assert second.done.exists(url)
     restored = second.done.get(url).info
     assert restored.status == "error"
-    assert "Shows" in restored.msg
+    assert "unusable" in restored.msg
     notifier.completed.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("allowed", [False, True])
-async def test_restored_download_applies_overrides_only_while_allowed(dq_env, allowed):
-    # A saved record never passes the request check that refuses overrides,
-    # so restoring it must not apply overrides the configuration disallows.
-    url = "https://example.com/watch?v=1"
-    dq_env.ALLOW_YTDL_OPTIONS_OVERRIDES = True
-    first = DownloadQueue(dq_env, AsyncMock())
-    entry = {"_type": "video", "id": "vid1", "title": "Test Video", "url": url, "webpage_url": url}
-    await first.add_entry(
-        entry, DownloadOptions(auto_start=False, ytdl_options_overrides={"ratelimit": 1234})
-    )
-    assert first.pending.get(url).ytdl_opts["ratelimit"] == 1234
-
-    dq_env.ALLOW_YTDL_OPTIONS_OVERRIDES = allowed
-    second = DownloadQueue(dq_env, AsyncMock())
-    await second._DownloadQueue__import_pending()
-
-    restored = second.pending.get(url)
-    assert ("ratelimit" in restored.ytdl_opts) is allowed
 
 
 @pytest.mark.asyncio
@@ -908,28 +665,6 @@ async def test_queued_download_carries_the_state_dir(dq_env):
     assert dq.pending.get(url).state_dir == dq_env.STATE_DIR
 
 
-@pytest.mark.asyncio
-async def test_feed_metadata_writer_is_kept_out_of_the_state_directory(dq_env):
-    dq_env.YTDL_OPTIONS = {"writeinfojson": True}
-    dq_env.STATE_DIR = os.path.join(dq_env.DOWNLOAD_DIR, ".metube")
-    os.makedirs(dq_env.STATE_DIR)
-    import ytdl as ytdl_module
-    real = ytdl_module._ConfinedYoutubeDL
-    seen = []
-
-    def spy(*args, **kwargs):
-        seen.append(kwargs.get("state_dir"))
-        return real(*args, **kwargs)
-
-    dq = DownloadQueue(dq_env, AsyncMock())
-    with patch.object(ytdl_module, "_ConfinedYoutubeDL", side_effect=spy), \
-         patch.object(DownloadQueue, "_DownloadQueue__extract_info", _feed_extract(_PLAYLIST_FEED)), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        await dq.add("https://example.com/playlist?list=PL123", DownloadOptions(auto_start=False))
-
-    assert seen and all(s == dq_env.STATE_DIR for s in seen)
-
-
 def test_download_passes_the_state_dir_to_its_writer(dq_env):
     info = DownloadInfo(
         id="vid1", title="t", url="https://example.com/v", quality="best",
@@ -937,64 +672,16 @@ def test_download_passes_the_state_dir_to_its_writer(dq_env):
         custom_name_prefix="", error=None, entry=None, playlist_item_limit=0,
         split_by_chapters=False, chapter_template="",
     )
-    dl = Download(dq_env.DOWNLOAD_DIR, dq_env.TEMP_DIR, "%(title)s.%(ext)s", "%(title)s.%(ext)s",
+    dl = Download(dq_env.DOWNLOAD_DIR, dq_env.TEMP_DIR,
                   "best", "any", {}, info, state_dir=dq_env.STATE_DIR)
     ydl = dl._make_youtube_dl({"quiet": True})
     assert ydl._state_dir == os.path.realpath(dq_env.STATE_DIR)
 
 
 @pytest.mark.asyncio
-async def test_channel_download_uses_output_template_when_channel_template_empty(dq_env):
-    """Channel tabs reported as playlists must honor OUTPUT_TEMPLATE when OUTPUT_TEMPLATE_CHANNEL is empty."""
-    notifier = AsyncMock()
-    dq_env.OUTPUT_TEMPLATE = "%(channel)s [YT]/%(title)s.%(ext)s"
-    dq_env.OUTPUT_TEMPLATE_CHANNEL = ""
-    dq_env.OUTPUT_TEMPLATE_PLAYLIST = ""
-
-    channel_id = "UCabcd123"
-
-    def fake_extract(self, url, *_args, **_kwargs):
-        return {
-            "_type": "playlist",
-            "id": channel_id,
-            "channel_id": channel_id,
-            "channel": "Odin",
-            "title": "Odin - Videos",
-            "entries": [
-                {
-                    "id": "vid1",
-                    "title": "Salvia Plath - Pondering",
-                    "url": "https://example.com/watch?v=1",
-                    "webpage_url": "https://example.com/watch?v=1",
-                    "channel": "Odin",
-                    "upload_date": "20130804",
-                },
-            ],
-        }
-
-    dq = DownloadQueue(dq_env, notifier)
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract):
-        result = await dq.add(
-            "https://www.youtube.com/@odin/videos",
-            DownloadOptions(auto_start=False),
-        )
-
-    assert result["status"] == "ok"
-    url = "https://example.com/watch?v=1"
-    assert dq.pending.exists(url)
-    download = dq.pending.get(url)
-    assert download.output_template.startswith("Odin [YT]/")
-    assert "Odin - Videos" not in download.output_template
-
-
-@pytest.mark.asyncio
 async def test_playlist_download_not_treated_as_channel(dq_env):
     """Real playlists (id != channel_id) must not be promoted to channel downloads."""
     notifier = AsyncMock()
-    dq_env.OUTPUT_TEMPLATE = "%(channel)s [YT]/%(title)s.%(ext)s"
-    dq_env.OUTPUT_TEMPLATE_CHANNEL = ""
-    dq_env.OUTPUT_TEMPLATE_PLAYLIST = "%(playlist_title)s/%(title)s.%(ext)s"
-
     def fake_extract(self, url, *_args, **_kwargs):
         return {
             "_type": "playlist",
@@ -1023,7 +710,9 @@ async def test_playlist_download_not_treated_as_channel(dq_env):
     url = "https://example.com/watch?v=1"
     assert dq.pending.exists(url)
     download = dq.pending.get(url)
-    assert download.output_template.startswith("My Playlist/")
+    assert download.info.entry["playlist_title"] == "My Playlist"
+    assert "channel_index" not in download.info.entry
+    assert download.download_dir == dq_env.DOWNLOAD_DIR
 
 
 def _channel_extraction(entry_id, **extra):
@@ -1048,11 +737,7 @@ def _channel_extraction(entry_id, **extra):
     }
 
 
-async def _add_and_get_template(dq_env, extraction, url):
-    dq_env.OUTPUT_TEMPLATE = "%(channel)s [YT]/%(title)s.%(ext)s"
-    dq_env.OUTPUT_TEMPLATE_CHANNEL = ""
-    dq_env.OUTPUT_TEMPLATE_PLAYLIST = "%(playlist_title)s/%(title)s.%(ext)s"
-
+async def _add_and_get_context(dq_env, extraction, url):
     def fake_extract(self, _url, *_args, **_kwargs):
         return extraction
 
@@ -1060,46 +745,51 @@ async def _add_and_get_template(dq_env, extraction, url):
     with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract):
         result = await dq.add(url, DownloadOptions(auto_start=False))
     assert result["status"] == "ok"
-    return dq.pending.get("https://example.com/watch?v=1").output_template
+    download = dq.pending.get("https://example.com/watch?v=1")
+    assert download.download_dir == dq_env.DOWNLOAD_DIR
+    return download.info.entry
 
 
 @pytest.mark.asyncio
 async def test_bare_handle_channel_url_is_treated_as_a_channel(dq_env):
     """A channel addressed as /@handle reports its id as the handle, not the
-    channel id, and was falling through to OUTPUT_TEMPLATE_PLAYLIST."""
-    template = await _add_and_get_template(
+    channel id, and was taken for a playlist."""
+    entry = await _add_and_get_context(
         dq_env,
         _channel_extraction("@odin", uploader_id="@odin"),
         "https://www.youtube.com/@odin",
     )
 
-    assert template.startswith("Odin [YT]/")
+    assert entry["channel_index"] == "1"
+    assert "playlist_index" not in entry
 
 
 @pytest.mark.asyncio
 async def test_legacy_vanity_channel_url_is_treated_as_a_channel(dq_env):
     """A legacy /c/Name URL reports the vanity name as its id, while
     uploader_id is still the handle."""
-    template = await _add_and_get_template(
+    entry = await _add_and_get_context(
         dq_env,
         _channel_extraction("Odin", uploader_id="@odin"),
         "https://www.youtube.com/c/Odin",
     )
 
-    assert template.startswith("Odin [YT]/")
+    assert entry["channel_index"] == "1"
+    assert "playlist_index" not in entry
 
 
 @pytest.mark.asyncio
 async def test_playlist_with_owner_uploader_id_is_still_a_playlist(dq_env):
     """A real playlist carries its owner's channel_id and uploader_id, but its
-    own id matches neither, so it must keep the playlist template."""
-    template = await _add_and_get_template(
+    own id matches neither, so it stays a playlist."""
+    entry = await _add_and_get_context(
         dq_env,
         _channel_extraction("PLxyz789", uploader_id="@odin", title="My Playlist"),
         "https://www.youtube.com/playlist?list=PLxyz789",
     )
 
-    assert template.startswith("My Playlist/")
+    assert entry["playlist_title"] == "My Playlist"
+    assert "channel_index" not in entry
 
 
 @pytest.mark.asyncio
@@ -1108,8 +798,6 @@ async def test_channel_without_a_tab_queues_each_tabs_videos(dq_env):
     entries are the tabs, each a playlist itself. Each tab used to be queued
     as one 'video' row that downloaded the whole tab, and retrying it moved
     its files to a differently named folder (#1111)."""
-    dq_env.OUTPUT_TEMPLATE_CHANNEL = "%(channel)s/%(title)s.%(ext)s"
-    dq_env.OUTPUT_TEMPLATE_PLAYLIST = "%(playlist_title)s/%(title)s.%(ext)s"
 
     def tab(name, video_ids):
         return {
@@ -1145,257 +833,20 @@ async def test_channel_without_a_tab_queues_each_tabs_videos(dq_env):
     queued = sorted(url for url, _ in dq.pending.items())
     assert queued == [f"https://example.com/watch?v={vid}" for vid in ("s1", "v1", "v2")]
     for _, download in dq.pending.items():
-        # Every tab files into the channel's folder, the same one a retry of
-        # any single video reproduces from its stored channel context.
-        assert download.output_template.startswith("Odin/")
+        # Every tab's videos go to the one download folder.
+        assert download.download_dir == dq_env.DOWNLOAD_DIR
         assert download.info.entry["channel"] == "Odin"
 
 
-@pytest.mark.asyncio
-async def test_add_merges_global_preset_and_override_options(dq_env):
-    notifier = AsyncMock()
-    dq_env.YTDL_OPTIONS = {"writesubtitles": False, "cookiefile": "/tmp/global.txt"}
-    dq_env.YTDL_OPTIONS_PRESETS = {
-        "Preset A": {"writesubtitles": True, "proxy": "http://preset-a"},
-        "Preset B": {"writesubtitles": False, "ratelimit": 1000},
-    }
-
-    def fake_extract(self, url, *_args, **_kwargs):
-        return {
-            "_type": "video",
-            "id": "vid2",
-            "title": "Preset Video",
-            "url": url,
-            "webpage_url": url,
-        }
-
-    dq = DownloadQueue(dq_env, notifier)
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract):
-        result = await dq.add(
-            "https://example.com/preset",
-            DownloadOptions(
-                auto_start=False,
-                ytdl_options_presets=["Preset A", "Preset B"],
-                ytdl_options_overrides={"proxy": "http://override", "embed_thumbnail": True},
-            ),
-        )
-
-    assert result["status"] == "ok"
-    queued = dq.pending.get("https://example.com/preset")
-    assert queued.ytdl_opts["cookiefile"] == "/tmp/global.txt"
-    assert queued.ytdl_opts["writesubtitles"] is False
-    assert queued.ytdl_opts["ratelimit"] == 1000
-    assert queued.ytdl_opts["proxy"] == "http://override"
-    assert queued.ytdl_opts["embed_thumbnail"] is True
-
-
-@pytest.mark.asyncio
-async def test_add_with_video_password_sets_ytdl_opt_and_reaches_extract_info(dq_env):
-    notifier = AsyncMock()
-    dq = DownloadQueue(dq_env, notifier)
-    url = "https://example.com/watch?v=1"
-    captured = {}
-
-    def fake_extract(self, extracted_url, *args, **kwargs):
-        captured["args"] = args
-        captured["kwargs"] = kwargs
-        return {
-            "_type": "video",
-            "id": "vid1",
-            "title": "Test Video",
-            "url": extracted_url,
-            "webpage_url": extracted_url,
-        }
-
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        result = await dq.add(url, DownloadOptions(video_password="s3cret pw"))
-
-    assert result["status"] == "ok"
-    assert captured["kwargs"]["video_password"] == "s3cret pw"
-    queued = dq.queue.get(url)
-    assert queued.ytdl_opts["videopassword"] == "s3cret pw"
-
-
-@pytest.mark.asyncio
-async def test_add_without_video_password_omits_videopassword_opt(dq_env):
-    notifier = AsyncMock()
-    dq = DownloadQueue(dq_env, notifier)
-    url = "https://example.com/watch?v=1"
-
-    def fake_extract(self, extracted_url, *_args, **_kwargs):
-        return {
-            "_type": "video",
-            "id": "vid1",
-            "title": "Test Video",
-            "url": extracted_url,
-            "webpage_url": extracted_url,
-        }
-
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        result = await dq.add(url, DownloadOptions())
-
-    assert result["status"] == "ok"
-    queued = dq.queue.get(url)
-    assert "videopassword" not in queued.ytdl_opts
-
-
-@pytest.mark.asyncio
-async def test_add_video_password_overrides_ytdl_options_overrides(dq_env):
-    # The dedicated field is the only place "videopassword" gets injected, so it
-    # must win over a same-named key smuggled through ytdl_options_overrides.
-    notifier = AsyncMock()
-    dq_env.ALLOW_YTDL_OPTIONS_OVERRIDES = True
-    dq = DownloadQueue(dq_env, notifier)
-    url = "https://example.com/watch?v=1"
-
-    def fake_extract(self, extracted_url, *_args, **_kwargs):
-        return {
-            "_type": "video",
-            "id": "vid1",
-            "title": "Test Video",
-            "url": extracted_url,
-            "webpage_url": extracted_url,
-        }
-
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        result = await dq.add(
-            url,
-            DownloadOptions(
-                ytdl_options_overrides={"videopassword": "other"},
-                video_password="s3cret pw",
-            ),
-        )
-
-    assert result["status"] == "ok"
-    queued = dq.queue.get(url)
-    assert queued.ytdl_opts["videopassword"] == "s3cret pw"
-
-
-@pytest.mark.asyncio
-async def test_retry_carries_the_video_password(dq_env):
-    notifier = AsyncMock()
-    dq = DownloadQueue(dq_env, notifier)
-    url = "https://example.com/watch?v=1"
-    await dq.done.put(
-        Download(None, None, None, None, "best", "any", {}, _failed_playlist_item(url, video_password="s3cret pw"))
-    )
-
-    def fake_extract(self, extracted_url, *_args, **_kwargs):
-        return {
-            "_type": "video",
-            "id": "vid1",
-            "title": "Test Video",
-            "url": extracted_url,
-            "webpage_url": extracted_url,
-        }
-
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        result = await dq.retry(url)
-
-    assert result["status"] == "ok"
-    queued = dq.queue.get(url)
-    assert queued.info.video_password == "s3cret pw"
-    assert queued.ytdl_opts["videopassword"] == "s3cret pw"
-
-
-@pytest.mark.asyncio
-async def test_extract_info_preset_null_download_archive_overrides_global(dq_env):
-    """Preset download_archive:null must apply during extract_info (global archive otherwise wins first)."""
-    dq_env.YTDL_OPTIONS = {"download_archive": "/tmp/archive.txt"}
-    dq_env.YTDL_OPTIONS_PRESETS = {"NoArchive": {"download_archive": None}}
-
-    captured_params: list = []
-
-    class FakeYoutubeDL:
-        def __init__(self, params=None):
-            captured_params.append(params)
-            self.params = dict(params or {})
-
-        def close(self):
-            pass
-
-        def extract_info(self, url, download=False):
-            return {
-                "_type": "video",
-                "id": "vid-archive",
-                "title": "Archive Test",
-                "url": url,
-                "webpage_url": url,
-            }
-
-    notifier = AsyncMock()
-    dq = DownloadQueue(dq_env, notifier)
-    with patch("ytdl.yt_dlp.YoutubeDL", FakeYoutubeDL):
-        result = await dq.add(
-            "https://example.com/archive-test",
-            DownloadOptions(auto_start=False, ytdl_options_presets=["NoArchive"]),
-        )
-
-    assert result["status"] == "ok"
-    assert len(captured_params) == 1
-    extract_params = captured_params[0]
-    assert extract_params.get("download_archive") is None
-    assert extract_params["extract_flat"] is True
-    assert extract_params["noplaylist"] is True
-
-
-@pytest.mark.asyncio
-async def test_extract_info_metube_extract_keys_win_over_preset(dq_env):
-    """MeTube's flat-extract settings must not be overridden by presets."""
-    dq_env.YTDL_OPTIONS = {}
-    dq_env.YTDL_OPTIONS_PRESETS = {
-        "TryOverride": {"extract_flat": False, "noplaylist": False},
-    }
-
-    captured_params: list = []
-
-    class FakeYoutubeDL:
-        def __init__(self, params=None):
-            captured_params.append(params)
-            self.params = dict(params or {})
-
-        def close(self):
-            pass
-
-        def extract_info(self, url, download=False):
-            return {
-                "_type": "video",
-                "id": "vid-flat",
-                "title": "Flat Test",
-                "url": url,
-                "webpage_url": url,
-            }
-
-    notifier = AsyncMock()
-    dq = DownloadQueue(dq_env, notifier)
-    with patch("ytdl.yt_dlp.YoutubeDL", FakeYoutubeDL):
-        result = await dq.add(
-            "https://example.com/flat-test",
-            DownloadOptions(auto_start=False, ytdl_options_presets=["TryOverride"]),
-        )
-
-    assert result["status"] == "ok"
-    assert captured_params[0]["extract_flat"] is True
-    assert captured_params[0]["noplaylist"] is True
-
-
-# The two tests below construct a real YoutubeDL and stub only the network
-# call: what they check is what YoutubeDL's constructor does to the params it
-# is given, which no fake can show. It fills its own default templates into
-# the outtmpl dict in place, so params sharing that dict with YTDL_OPTIONS or a
-# preset rewrote the config, and from the first extraction on yt-dlp's
-# "%(title)s [%(id)s].%(ext)s" beat OUTPUT_TEMPLATE in every download.
+# Constructs a real YoutubeDL and stubs only the network call: YoutubeDL fills
+# its own default templates into the outtmpl dict in place, so params sharing
+# that dict with YTDL_OPTIONS would rewrite the configuration.
 
 
 @pytest.mark.asyncio
 async def test_extraction_leaves_the_configured_outtmpl_alone(dq_env):
     dq_env.YTDL_OPTIONS = {"outtmpl": {"thumbnail": "thumbs/%(title)s.%(ext)s"}}
-    dq_env.YTDL_OPTIONS_PRESETS = {"Covers": {"outtmpl": {"pl_thumbnail": "covers/%(title)s.%(ext)s"}}}
-    configured = copy.deepcopy((dq_env.YTDL_OPTIONS, dq_env.YTDL_OPTIONS_PRESETS))
+    configured = copy.deepcopy(dq_env.YTDL_OPTIONS)
 
     def extract_info(self, url, download=False):
         return {"_type": "video", "id": url[-1], "title": "Clip", "url": url, "webpage_url": url}
@@ -1403,26 +854,10 @@ async def test_extraction_leaves_the_configured_outtmpl_alone(dq_env):
     dq = DownloadQueue(dq_env, AsyncMock())
     with patch.object(yt_dlp.YoutubeDL, "extract_info", extract_info):
         for url in ("https://example.com/watch?v=1", "https://example.com/watch?v=2"):
-            result = await dq.add(url, DownloadOptions(auto_start=False, ytdl_options_presets=["Covers"]))
+            result = await dq.add(url, DownloadOptions(auto_start=False))
             assert result["status"] == "ok"
 
-    assert (dq_env.YTDL_OPTIONS, dq_env.YTDL_OPTIONS_PRESETS) == configured
-    # The preset's outtmpl replaces the global one, as any preset key does, and
-    # nothing of yt-dlp's crept in, so the download's own merge still puts
-    # OUTPUT_TEMPLATE in as the default template.
-    assert dq.pending.get("https://example.com/watch?v=2").ytdl_opts["outtmpl"] == {
-        "pl_thumbnail": "covers/%(title)s.%(ext)s",
-    }
-
-
-def test_subscription_scan_leaves_the_configured_outtmpl_alone(dq_env):
-    dq_env.YTDL_OPTIONS = {"outtmpl": {"thumbnail": "thumbs/%(title)s.%(ext)s"}}
-    extra_opts = {"outtmpl": {"pl_thumbnail": "covers/%(title)s.%(ext)s"}}
-    configured = copy.deepcopy((dq_env.YTDL_OPTIONS, extra_opts))
-
-    yt_dlp.YoutubeDL(subscriptions._build_ydl_params(dq_env, extra_opts=extra_opts))
-
-    assert (dq_env.YTDL_OPTIONS, extra_opts) == configured
+    assert dq_env.YTDL_OPTIONS == configured
 
 
 def _feed_extract(feed):
@@ -1464,243 +899,12 @@ _PLAYLIST_FEED = {
 }
 
 
-@pytest.mark.parametrize("feed, option, template, expected, resolved", [
-    (_CHANNEL_FEED, "OUTPUT_TEMPLATE_CHANNEL", "%(channel)s/%(title)s.%(ext)s",
-     "Vanessa/%(upload_date)s %(title)s.%(ext)s", "Vanessa/20240102 One.mp4"),
-    (_PLAYLIST_FEED, "OUTPUT_TEMPLATE_PLAYLIST", "%(playlist_title)s/%(title)s.%(ext)s",
-     "My Playlist/%(upload_date)s %(title)s.%(ext)s", "My Playlist/20240102 One.mp4"),
-])
-@pytest.mark.asyncio
-async def test_custom_name_prefix_applies_to_feed_downloads(dq_env, feed, option, template, expected, resolved):
-    """Issue #1118: picking the feed template replaced the prefixed one."""
-    setattr(dq_env, option, template)
-
-    dq = DownloadQueue(dq_env, AsyncMock())
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", _feed_extract(feed)):
-        result = await dq.add(
-            feed["webpage_url"],
-            DownloadOptions(custom_name_prefix="%(upload_date)s ", auto_start=False),
-        )
-
-    assert result["status"] == "ok"
-    download = dq.pending.get("https://example.com/v1")
-    assert download.output_template == expected
-    with yt_dlp.YoutubeDL({'quiet': True}) as ydl:
-        resolved_filename = ydl.evaluate_outtmpl(
-            download.output_template,
-            {**download.info.entry, "upload_date": "20240102", "ext": "mp4"},
-        )
-    assert resolved_filename == resolved
-
-
-def test_custom_name_prefix_applies_to_chapter_files(dq_env):
-    info = DownloadInfo(
-        id="v1", title="One", url="https://example.com/v1", quality="best",
-        download_type="video", codec="auto", format="any", folder="",
-        custom_name_prefix="%(upload_date)s ", error=None, entry=None,
-        playlist_item_limit=0, split_by_chapters=True,
-        chapter_template="%(title)s - %(section_number)02d - %(section_title)s.%(ext)s",
-    )
-    download = Download(dq_env.DOWNLOAD_DIR, dq_env.TEMP_DIR, "%(title)s.%(ext)s",
-                        "%(title)s.%(ext)s", "best", "any", {}, info)
-    download.status_queue = MagicMock()
-    captured = {}
-
-    class FakeYDL:
-        def download(self, urls):
-            return 0
-
-    def fake_make(self, params):
-        captured.update(params)
-        return FakeYDL()
-
-    with patch.object(Download, "_make_youtube_dl", fake_make), \
-         patch("ytdl.install_socket_guard"), \
-         patch("ytdl.os.setpgrp", create=True), \
-         patch("ytdl.signal.set_wakeup_fd"), \
-         patch("ytdl.signal.signal"):
-        download._download()
-
-    assert captured["outtmpl"]["chapter"] == (
-        "%(upload_date)s %(title)s - %(section_number)02d - %(section_title)s.%(ext)s"
-    )
-
-
 def _written_files(root):
     found = []
     for dirpath, _dirs, files in os.walk(root):
         for f in files:
             found.append(os.path.relpath(os.path.join(dirpath, f), root))
     return sorted(found)
-
-
-@pytest.mark.asyncio
-async def test_channel_feed_metadata_lands_beside_its_items(dq_env):
-    """Issues #660/#1040: the feed-level .info.json follows the same template
-    the items use, so it sits in the channel's own folder rather than in
-    DOWNLOAD_DIR under yt-dlp's pl_* default name."""
-    dq_env.YTDL_OPTIONS = {"writeinfojson": True}
-    dq_env.OUTPUT_TEMPLATE_CHANNEL = "%(channel)s/%(title)s.%(ext)s"
-
-    dq = DownloadQueue(dq_env, AsyncMock())
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", _feed_extract(_CHANNEL_FEED)), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        result = await dq.add(
-            "https://example.com/@vanessa/videos",
-            DownloadOptions(auto_start=False),
-        )
-
-    assert result["status"] == "ok"
-    assert _written_files(dq_env.DOWNLOAD_DIR) == [
-        os.path.join("Vanessa", "Vanessa - Videos.info.json")
-    ]
-
-
-@pytest.mark.asyncio
-async def test_playlist_feed_metadata_uses_the_playlist_template(dq_env):
-    dq_env.YTDL_OPTIONS = {"writeinfojson": True}
-    dq_env.OUTPUT_TEMPLATE_PLAYLIST = "%(playlist_title)s/%(title)s.%(ext)s"
-
-    dq = DownloadQueue(dq_env, AsyncMock())
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", _feed_extract(_PLAYLIST_FEED)), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        await dq.add("https://example.com/playlist?list=PL123", DownloadOptions(auto_start=False))
-
-    assert _written_files(dq_env.DOWNLOAD_DIR) == [
-        os.path.join("My Playlist", "My Playlist.info.json")
-    ]
-
-
-@pytest.mark.asyncio
-async def test_feed_metadata_honours_custom_folder(dq_env):
-    dq_env.YTDL_OPTIONS = {"writeinfojson": True}
-    dq_env.OUTPUT_TEMPLATE_PLAYLIST = "%(playlist_title)s/%(title)s.%(ext)s"
-
-    dq = DownloadQueue(dq_env, AsyncMock())
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", _feed_extract(_PLAYLIST_FEED)), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        await dq.add(
-            "https://example.com/playlist?list=PL123",
-            DownloadOptions(folder="Music", auto_start=False),
-        )
-
-    assert _written_files(dq_env.DOWNLOAD_DIR) == [
-        os.path.join("Music", "My Playlist", "My Playlist.info.json")
-    ]
-
-
-@pytest.mark.asyncio
-async def test_no_feed_metadata_without_writeinfojson(dq_env):
-    """Nothing new appears for users who never asked for these files."""
-    dq_env.YTDL_OPTIONS = {}
-
-    dq = DownloadQueue(dq_env, AsyncMock())
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", _feed_extract(_PLAYLIST_FEED)), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        await dq.add("https://example.com/playlist?list=PL123", DownloadOptions(auto_start=False))
-
-    assert _written_files(dq_env.DOWNLOAD_DIR) == []
-
-
-@pytest.mark.asyncio
-async def test_feed_metadata_can_be_turned_off_by_the_user(dq_env):
-    dq_env.YTDL_OPTIONS = {"writeinfojson": True, "allow_playlist_files": False}
-
-    dq = DownloadQueue(dq_env, AsyncMock())
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", _feed_extract(_PLAYLIST_FEED)), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        await dq.add("https://example.com/playlist?list=PL123", DownloadOptions(auto_start=False))
-
-    assert _written_files(dq_env.DOWNLOAD_DIR) == []
-
-
-@pytest.mark.asyncio
-async def test_feed_metadata_failure_does_not_fail_the_add(dq_env):
-    dq_env.YTDL_OPTIONS = {"writeinfojson": True}
-
-    dq = DownloadQueue(dq_env, AsyncMock())
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", _feed_extract(_PLAYLIST_FEED)), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()), \
-         patch.object(
-             DownloadQueue, "_DownloadQueue__write_feed_metadata_sync",
-             side_effect=OSError("read-only filesystem"),
-         ):
-        result = await dq.add(
-            "https://example.com/playlist?list=PL123",
-            DownloadOptions(auto_start=False),
-        )
-
-    assert result["status"] == "ok"
-    assert dq.pending.exists("https://example.com/v1")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("feed, field", [(_PLAYLIST_FEED, "title"), (_CHANNEL_FEED, "channel")])
-async def test_feed_metadata_cannot_escape_the_download_directory(dq_env, feed, field):
-    """A feed title of exactly '..' survives yt-dlp's field sanitiser, and the
-    default templates put a literal '/' after it."""
-    dq_env.YTDL_OPTIONS = {"writeinfojson": True}
-    dq_env.OUTPUT_TEMPLATE_PLAYLIST = "%(playlist_title)s/%(title)s.%(ext)s"
-    dq_env.OUTPUT_TEMPLATE_CHANNEL = "%(channel)s/%(title)s.%(ext)s"
-    hostile = {**feed, field: ".."}
-    parent = os.path.dirname(dq_env.DOWNLOAD_DIR)
-
-    dq = DownloadQueue(dq_env, AsyncMock())
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", _feed_extract(hostile)), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        result = await dq.add(hostile["webpage_url"], DownloadOptions(auto_start=False))
-
-    assert result["status"] == "ok"
-    assert [f for f in _written_files(parent) if f.endswith(".info.json")] == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("redirect", [False, True])
-async def test_feed_thumbnail_cannot_reach_internal_hosts(dq_env, redirect):
-    """The feed-metadata pass runs in the main process and saves the thumbnail
-    it fetches where /download serves it, so the feed's thumbnail URL — or a
-    redirect from it — must not reach an internal service."""
-    import http.server
-    import threading
-
-    hits: list = []
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            hits.append(self.path)
-            if self.path == "/redirect":
-                self.send_response(302)
-                self.send_header("Location", "/secret")
-                self.end_headers()
-                return
-            body = b"internal response"
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_args):
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        base = f"http://127.0.0.1:{server.server_port}"
-        feed = {**_PLAYLIST_FEED, "thumbnail": base + ("/redirect" if redirect else "/secret")}
-        dq_env.YTDL_OPTIONS = {"writeinfojson": True, "writethumbnail": True}
-
-        dq = DownloadQueue(dq_env, AsyncMock())
-        with patch.object(DownloadQueue, "_DownloadQueue__extract_info", _feed_extract(feed)), \
-             patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-            result = await dq.add(feed["webpage_url"], DownloadOptions(auto_start=False))
-    finally:
-        server.shutdown()
-        server.server_close()
-
-    assert result["status"] == "ok"
-    assert hits == []
-    # The refused thumbnail is a warning: the rest of the metadata still lands.
-    assert _written_files(dq_env.DOWNLOAD_DIR) == ["My Playlist.info.json"]
 
 
 def _serve_redirect_to_internal(hits):
@@ -1795,32 +999,6 @@ async def test_extraction_pass_never_writes_feed_metadata(dq_env):
     assert captured[0]["allow_playlist_files"] is False
 
 
-@pytest.mark.asyncio
-async def test_add_sets_clip_bounds_on_download_info(dq_env):
-    notifier = AsyncMock()
-
-    def fake_extract(self, url, *_args, **_kwargs):
-        return {
-            "_type": "video",
-            "id": "vid1",
-            "title": "Test Video",
-            "url": url,
-            "webpage_url": url,
-        }
-
-    dq = DownloadQueue(dq_env, notifier)
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_extract):
-        result = await dq.add(
-            "https://example.com/clip",
-            DownloadOptions(auto_start=False, clip_start=10.0, clip_end=99.5),
-        )
-
-    assert result["status"] == "ok"
-    download = dq.pending.get("https://example.com/clip")
-    assert download.info.clip_start == 10.0
-    assert download.info.clip_end == 99.5
-
-
 def _upcoming_entry(url: str, *, release_timestamp: float | None = None) -> dict:
     return {
         "_type": "video",
@@ -1902,58 +1080,6 @@ async def test_probe_scheduled_starts_when_live(dq_env):
     assert download.info.live_status == "is_live"
     assert download.info.status == "queued"
     start_mock.assert_called_once_with(download)
-
-
-@pytest.mark.asyncio
-async def test_probe_scheduled_download_passes_video_password(dq_env):
-    # A password-protected upcoming stream must keep re-authenticating on every
-    # scheduled probe, not just on the initial add. add_entry() deliberately
-    # doesn't accept video_password (subscriptions are out of scope for it), so
-    # build the DownloadInfo directly, the same way _failed_playlist_item does.
-    notifier = AsyncMock()
-    url = "https://example.com/live-upcoming-pw"
-    dq = DownloadQueue(dq_env, notifier)
-
-    info = DownloadInfo(
-        id="live1",
-        title="Live Now (Upcoming)",
-        url=url,
-        quality="best",
-        download_type="video",
-        codec="auto",
-        format="any",
-        folder="",
-        custom_name_prefix="",
-        error=None,
-        entry=None,
-        playlist_item_limit=0,
-        split_by_chapters=False,
-        chapter_template="",
-        live_status="is_upcoming",
-        video_password="s3cret pw",
-    )
-    info.status = "scheduled"
-    download = Download(None, None, None, None, "best", "any", {}, info)
-
-    captured = {}
-
-    def fake_probe_extract(self, probe_url, ytdl_options_presets=None, ytdl_options_overrides=None, video_password=None):
-        captured["video_password"] = video_password
-        return {
-            "_type": "video",
-            "id": "live1",
-            "title": "Live Now",
-            "url": url,
-            "webpage_url": url,
-            "live_status": "is_live",
-            "formats": [{"format_id": "22"}],
-        }
-
-    with patch.object(DownloadQueue, "_DownloadQueue__extract_info", fake_probe_extract), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        await dq._probe_scheduled_download(download)
-
-    assert captured["video_password"] == "s3cret pw"
 
 
 @pytest.mark.asyncio
@@ -2253,7 +1379,7 @@ def _make_download(dq_env, *, download_type="video", status="downloading", filen
     info.filename = filename
     info.size = 123 if filename else None
     return Download(
-        dq_env.DOWNLOAD_DIR, dq_env.TEMP_DIR, "%(title)s.%(ext)s", "%(title)s.%(ext)s", "best", "any", {}, info
+        dq_env.DOWNLOAD_DIR, dq_env.TEMP_DIR, "best", "any", {}, info
     )
 
 
@@ -2438,8 +1564,7 @@ async def test_download_that_fails_to_start_becomes_a_failed_row(dq_env):
         codec="auto", format="any", folder="", custom_name_prefix="", error=None, entry=None,
         playlist_item_limit=0, split_by_chapters=False, chapter_template="",
     )
-    download = Download(dq_env.DOWNLOAD_DIR, dq_env.TEMP_DIR, "%(title)s.%(ext)s",
-                        "%(title)s.%(ext)s", "best", "any", {}, info)
+    download = Download(dq_env.DOWNLOAD_DIR, dq_env.TEMP_DIR, "best", "any", {}, info)
     await dq.queue.put(download)
 
     with patch.object(Download, "start", new=AsyncMock(side_effect=OSError("Resource temporarily unavailable"))):
@@ -2460,8 +1585,7 @@ async def test_a_worker_left_running_by_a_failed_start_is_stopped(dq_env):
         codec="auto", format="any", folder="", custom_name_prefix="", error=None, entry=None,
         playlist_item_limit=0, split_by_chapters=False, chapter_template="",
     )
-    download = Download(dq_env.DOWNLOAD_DIR, dq_env.TEMP_DIR, "%(title)s.%(ext)s",
-                        "%(title)s.%(ext)s", "best", "any", {}, info)
+    download = Download(dq_env.DOWNLOAD_DIR, dq_env.TEMP_DIR, "best", "any", {}, info)
     await dq.queue.put(download)
 
     with patch.object(Download, "start", new=AsyncMock(side_effect=RuntimeError("notify failed"))), \
@@ -2649,21 +1773,6 @@ async def test_closing_the_extractor_leaves_the_cookies_file_alone(dq_env):
     assert dq_env.YTDL_OPTIONS == {"cookiefile": cookiefile}
 
 
-@pytest.mark.asyncio
-async def test_feed_metadata_writer_closes_its_youtubedl(dq_env):
-    import ytdl as ytdl_module
-    dq_env.YTDL_OPTIONS = {"writeinfojson": True}
-    patcher, closed = _spy_on_close()
-    dq = DownloadQueue(dq_env, AsyncMock())
-    with patcher, \
-         patch.object(DownloadQueue, "_DownloadQueue__extract_info", _feed_extract(_PLAYLIST_FEED)), \
-         patch.object(DownloadQueue, "_DownloadQueue__start_download", new=AsyncMock()):
-        result = await dq.add("https://example.com/playlist?list=PL123", DownloadOptions(auto_start=False))
-
-    assert result["status"] == "ok"
-    assert any(isinstance(ydl, ytdl_module._ConfinedYoutubeDL) for ydl in closed)
-
-
 # The subscription and Browse scan (extract_flat_playlist) closes its YoutubeDL
 # the same way: without writing the cookies file back, which raised after a
 # successful scan when the file was read-only, and only once the lazy playlist
@@ -2695,7 +1804,7 @@ def test_flat_playlist_scan_with_a_read_only_cookies_file(dq_env):
     patcher, closed = _spy_on_close()
     try:
         with patcher, patch.object(yt_dlp.YoutubeDL, "extract_info", _flat_playlist_extract_info):
-            info, entries = subscriptions.extract_flat_playlist(
+            info, entries = feeds.extract_flat_playlist(
                 dq_env, "https://example.com/playlist?list=PL1", 5)
     finally:
         os.chmod(cookiefile, 0o644)
@@ -2710,7 +1819,7 @@ def test_flat_playlist_scan_with_a_read_only_cookies_file(dq_env):
 def test_flat_playlist_scan_reads_the_lazy_playlist_before_closing(dq_env):
     patcher, closed = _spy_on_close()
     with patcher, patch.object(yt_dlp.YoutubeDL, "extract_info", _flat_playlist_extract_info):
-        info, entries = subscriptions.extract_flat_playlist(
+        info, entries = feeds.extract_flat_playlist(
             dq_env, "https://example.com/playlist?list=PL1", 5)
 
     assert [e["id"] for e in entries] == ["v1"]

@@ -16,16 +16,16 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 
-from app.api import Services, router
-from app.config import Settings, get_settings
-from app.jobs import ImportRunner, ProviderFactory
-from app.logging_setup import setup_logging
-from app.providers.base import Provider
-from app.providers.spotify import SpotifyProvider
-from app.providers.youtube import YouTubeProvider
-from app.security import SecurityMiddleware
-from app.sessions import LoginRateLimiter, SessionStore
-from app.subsonic import (
+from navidrome.api import Services, router
+from navidrome.config import Settings, get_settings
+from navidrome.jobs import ImportRunner, ProviderFactory
+from navidrome.logging_setup import setup_logging
+from navidrome.providers.base import Provider
+from navidrome.providers.spotify import SpotifyProvider
+from navidrome.providers.youtube import YouTubeProvider
+from navidrome.security import SecurityMiddleware
+from navidrome.sessions import LoginRateLimiter, SessionStore
+from navidrome.subsonic import (
     ERROR_NOT_AUTHORIZED,
     ERROR_NOT_FOUND,
     ERROR_WRONG_CREDENTIALS,
@@ -33,7 +33,7 @@ from app.subsonic import (
     SubsonicClient,
     SubsonicError,
 )
-from app.urls import FETCH_TIMEOUT, Source
+from navidrome.urls import FETCH_TIMEOUT, Source
 
 log = logging.getLogger(__name__)
 

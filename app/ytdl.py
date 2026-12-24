@@ -1,5 +1,7 @@
 import os
 import shutil
+import tempfile
+import uuid
 import yt_dlp
 import collections
 import collections.abc
@@ -20,18 +22,18 @@ from typing import Any, Optional
 
 import yt_dlp.networking.impersonate
 from yt_dlp.postprocessor.common import PostProcessor
-from yt_dlp.utils import STR_FORMAT_RE_TMPL, STR_FORMAT_TYPES
 import bg_tasks
-from dl_formats import get_format, get_opts, merge_ytdl_option_layers
+from dl_formats import get_format, get_opts
 from download_options import DownloadOptions
 import format_catalog
 from music_metadata import MusicMetadataPreProcessor
 from datetime import datetime
 from state_store import AtomicJsonStore, from_json_compatible, read_legacy_shelf, to_json_compatible
-from subscriptions import (
+from feeds import (
     _entry_id, _pot_provider_urls, annotate_feed_entry, closing_ydl, extraction_guard,
     is_channel_extraction, unexpected_ytdl_error,
 )
+from naming import OUTPUT_TEMPLATE, AlreadyDownloaded, NameClaims, SongNamePreProcessor
 from url_guard import validate_url, install_socket_guard, download_proxies
 import ffmpeg_guard  # noqa: F401 -- importing it puts ffmpeg's connections behind the guard
 from urllib.parse import urlsplit
@@ -116,7 +118,7 @@ class _ExtractYtdlLogger(_DownloadYtdlLogger):
     def empty_result_message(self):
         if self.in_archive:
             return ('Already recorded in the download archive, so yt-dlp skipped it. To download it '
-                    'again, use a preset or override with "download_archive": null.')
+                    'again, remove it from the archive file set in YTDL_OPTIONS.')
         if self.errors:
             return self.errors[-1]
         return 'yt-dlp returned nothing for this URL; see the MeTube log for its output.'
@@ -216,24 +218,6 @@ class _AlbumArtistPostProcessor(PostProcessor):
         return [], info
 
 
-def _merge_option_dict(ours: dict, theirs: Any, *, str_key: Optional[str] = None) -> dict:
-    """Overlay a user-supplied yt-dlp dict option onto MeTube's own.
-
-    User keys win, so a deliberate override still takes effect. yt-dlp also
-    accepts a bare string for some of these options (``outtmpl``), meaning the
-    *str_key* entry; anything else unusable is ignored with a warning rather
-    than passed on to fail inside yt-dlp.
-    """
-    if theirs is None:
-        return dict(ours)
-    if isinstance(theirs, dict):
-        return {**ours, **theirs}
-    if str_key is not None and isinstance(theirs, str):
-        return {**ours, str_key: theirs}
-    log.warning(f'Ignoring a yt-dlp option that should be a dict, got {theirs!r}')
-    return dict(ours)
-
-
 def _is_within_directory(real_base: str, real_target: str) -> bool:
     """True if ``real_target`` is inside (or equal to) ``real_base``.
 
@@ -248,31 +232,6 @@ def _is_within_directory(real_base: str, real_target: str) -> bool:
         # Raised when paths are on different drives (Windows) or mix
         # absolute/relative; treat as outside the base directory.
         return False
-
-
-# Characters that are invalid in Windows/NTFS path components. These are pre-
-# sanitised when substituting playlist/channel titles into output templates so
-# that downloads do not fail on NTFS-mounted volumes or Windows Docker hosts.
-_WINDOWS_INVALID_PATH_CHARS = re.compile(r'[\\:*?"<>|]')
-_PATH_SEP_OR_TRAVERSAL = re.compile(r'[\\/]|\.\.')
-
-
-def _sanitize_path_component(value: Any) -> Any:
-    """Replace characters that are invalid in Windows path components with '_'.
-
-    Non-string values (int, float, None, …) are passed through unchanged so
-    that numeric format specs (e.g. ``%(playlist_index)02d``) still work.
-    Only string values are sanitised because Windows-invalid characters are
-    only a concern for human-readable strings (titles, channel names, etc.)
-    that may end up as directory names.  Path separators and ``..`` segments
-    are also collapsed so attacker-controlled playlist/channel titles cannot
-    escape the download directory via the output template.
-    """
-    if not isinstance(value, str):
-        return value
-    value = _WINDOWS_INVALID_PATH_CHARS.sub('_', value)
-    value = _PATH_SEP_OR_TRAVERSAL.sub('_', value)
-    return value.lstrip('.').strip() or '_'
 
 
 # Room left for the suffixes yt-dlp appends after prepare_filename has run:
@@ -295,8 +254,7 @@ def _name_max_bytes(directory: str) -> int:
     try:
         return int(os.pathconf(directory or '.', 'PC_NAME_MAX'))
     except (OSError, ValueError, AttributeError):
-        # The directory may not exist yet (CREATE_CUSTOM_DIRS makes it during
-        # the download), and pathconf is not available on every platform.
+        # The directory may not exist yet, and pathconf is not available on every platform.
         return _FALLBACK_NAME_MAX_BYTES
 
 
@@ -417,55 +375,12 @@ class _ConfinedYoutubeDL(yt_dlp.YoutubeDL):
             *(f for f in files_to_delete if f != self._reused_file), **kwargs)
 
 
-# Regex matching yt-dlp output-template field references, e.g. ``%(title)s``
-# or ``%(playlist_index)03d``.  Built from yt-dlp's own ``STR_FORMAT_RE_TMPL``
-# so that it stays in sync with upstream changes to the template syntax.
-_OUTTMPL_FIELD_RE = re.compile(
-    STR_FORMAT_RE_TMPL.format('[^)]+', f'[{STR_FORMAT_TYPES}ljhqBUDS]')
-)
-
-
-def _resolve_outtmpl_fields(template: str, info_dict: dict, prefixes: tuple[str, ...]) -> str:
-    """Resolve specific fields in an output template using yt-dlp's template engine.
-
-    Only field references whose root name starts with one of *prefixes* are
-    evaluated.  All other references are left untouched so that yt-dlp can
-    resolve them later during the actual download.
-
-    This delegates to ``YoutubeDL.evaluate_outtmpl`` for each targeted field
-    reference, giving access to the full yt-dlp template syntax (defaults,
-    conditional formatting, math operations, datetime formatting, etc.).
-    """
-    matches = list(_OUTTMPL_FIELD_RE.finditer(template))
-    if not matches:
-        return template
-
-    with yt_dlp.YoutubeDL({'quiet': True}) as ydl:
-        for match in reversed(matches):
-            key = match.group('key')
-            if key is None:
-                continue
-            root = re.match(r'\w+', key)
-            if root is None or not root.group(0).startswith(prefixes):
-                continue
-            resolved = ydl.evaluate_outtmpl(match.group(0), info_dict)
-            template = template[:match.start()] + resolved + template[match.end():]
-
-    return template
-
-
 def _join_prefix(prefix: str, name: str) -> str:
     """*prefix* before *name*, with a '.' between them unless the prefix already
     ends in a separator: "Show - " gives "Show - Title", not "Show - .Title" (#994)."""
     if prefix[-1:].isspace() or prefix.endswith(('-', '_', '.')):
         return f'{prefix}{name}'
     return f'{prefix}.{name}'
-
-
-def _prefix_outtmpl_basename(template: str, prefix: str) -> str:
-    """Put *prefix* on the final path component, keeping '/' separators."""
-    directory, _, name = template.rpartition('/')
-    return f'{directory}/{_join_prefix(prefix, name)}' if directory else _join_prefix(prefix, name)
 
 
 _MAX_ENTRY_SANITIZE_DEPTH = 64
@@ -881,6 +796,15 @@ def _download_info_from_record(record: dict[str, Any]) -> DownloadInfo:
     info.__setstate__({key: from_json_compatible(value) for key, value in record.items()})
     return info
 
+# yt-dlp options this app sets itself. They are dropped from YTDL_OPTIONS.
+_FIXED_YTDL_KEYS = frozenset((
+    'format', 'outtmpl', 'paths', 'download_ranges', 'skip_download', 'writethumbnail', 'final_ext',
+))
+
+# Holds one folder per running download, inside TEMP_DIR.
+WORKING_DIR_NAME = '.downloading'
+
+
 class Download:
     manager = None
 
@@ -890,20 +814,23 @@ class Download:
             cls.manager.shutdown()
             cls.manager = None
 
-    def __init__(self, download_dir, temp_dir, output_template, output_template_chapter, quality, format, ytdl_opts, info, allow_private=False, state_dir=None):
+    def __init__(self, download_dir, temp_dir, quality, format, ytdl_opts, info, allow_private=False, state_dir=None, claims_dir=None):
         self._init_state(info)
         self.download_dir = download_dir
         self.temp_dir = temp_dir
         self.state_dir = state_dir
-        self.output_template = output_template
-        self.output_template_chapter = output_template_chapter
         self.allow_private = allow_private
+        # Names this download's claims on file names, and its own working folder.
+        self.token = uuid.uuid4().hex
+        self.claims = NameClaims(claims_dir, self.token) if claims_dir else None
         self.format = get_format(
             getattr(info, 'download_type', 'video'),
             getattr(info, 'codec', 'auto'),
             format,
             quality,
         )
+        # Not for YTDL_OPTIONS to decide: what is downloaded, and what is written into it.
+        ytdl_opts = {k: v for k, v in ytdl_opts.items() if k not in _FIXED_YTDL_KEYS}
         self.ytdl_opts = get_opts(
             getattr(info, 'download_type', 'video'),
             getattr(info, 'codec', 'auto'),
@@ -920,7 +847,8 @@ class Download:
     def _init_state(self, info):
         self.info = info
         self.download_dir = self.temp_dir = None
-        self.output_template = self.output_template_chapter = None
+        self.claims = None
+        self.token = None
         self.allow_private = False
         self.format = None
         self.ytdl_opts = {}
@@ -1052,7 +980,31 @@ class Download:
                 ),
                 when='pre_process',
             )
+            # Last of the three: it picks the file name, and the two above look
+            # at which fields the site itself supplied.
+            ydl.add_post_processor(
+                SongNamePreProcessor(ydl, directory=self.download_dir, claims=self.claims),
+                when='pre_process',
+            )
         return ydl
+
+    def _working_dir(self):
+        """A hidden folder of its own for this download's unfinished files.
+
+        Two videos can share a file name, and yt-dlp resumes or reuses whatever
+        it finds under the name it is about to write. Kept apart, one song can
+        never continue another's partial file, and the download folder only
+        ever receives finished songs.
+        """
+        return os.path.join(self.temp_dir, WORKING_DIR_NAME, self.token)
+
+    def _remove_working_dir(self):
+        if self.temp_dir and self.token:
+            shutil.rmtree(self._working_dir(), ignore_errors=True)
+            try:
+                os.rmdir(os.path.dirname(self._working_dir()))
+            except OSError:
+                pass  # another download is using it, or it was never made
 
     def _download(self):
         # Run in our own process group so cancel() can SIGKILL the whole
@@ -1106,67 +1058,16 @@ class Download:
                 'fragment_retries': _DOWNLOAD_RETRIES,
                 'retry_sleep_functions': {'http': _retry_sleep},
                 **self.ytdl_opts,
-                # paths and outtmpl are dicts of independent keys. A user value
-                # (YTDL_OPTIONS, a preset, an override) is merged into MeTube's
-                # rather than replacing it, so {"outtmpl": {"thumbnail": ...}}
-                # changes the thumbnail name without also throwing away
-                # OUTPUT_TEMPLATE, the chapter template and the download folder.
-                'paths': _merge_option_dict(
-                    {"home": self.download_dir, "temp": self.temp_dir}, self.ytdl_opts.get('paths')),
-                'outtmpl': _merge_option_dict(
-                    {"default": self.output_template, "chapter": self.output_template_chapter},
-                    self.ytdl_opts.get('outtmpl'), str_key='default'),
+                # After **self.ytdl_opts: where files go and what they are
+                # called is fixed, whatever YTDL_OPTIONS says.
+                'paths': {'home': self.download_dir, 'temp': self._working_dir()},
+                'outtmpl': {'default': OUTPUT_TEMPLATE},
             }
             # Set after the ytdl_opts merge: the status reporting and failure
             # messages depend on these, so user options must not replace them.
             ytdl_params['progress_hooks'] = [put_status]
             ytdl_params['postprocessor_hooks'] = [put_status_postprocessor]
             ytdl_params['logger'] = ytdl_logger
-
-            # SponsorBlock: mark sponsor segments and cut them out, the same
-            # postprocessor pair the CLI's --sponsorblock-remove sponsor builds.
-            # This has to stay above the chapter-splitting block: yt-dlp runs
-            # same-stage postprocessors in list order, and ModifyChapters must
-            # rewrite the chapter list before FFmpegSplitChapters cuts the file
-            # up, or the chapter files keep the sponsor segments and the
-            # removal desyncs the remaining chapter timings.
-            if getattr(self.info, 'sponsorblock', False):
-                if 'postprocessors' not in ytdl_params:
-                    ytdl_params['postprocessors'] = []
-                ytdl_params['postprocessors'].append({
-                    'key': 'SponsorBlock',
-                    'categories': ['sponsor'],
-                    'when': 'after_filter',
-                })
-                ytdl_params['postprocessors'].append({
-                    'key': 'ModifyChapters',
-                    'remove_sponsor_segments': ['sponsor'],
-                    'force_keyframes': False,
-                })
-
-            # Add chapter splitting options if enabled
-            if self.info.split_by_chapters:
-                chapter_template = self.info.chapter_template
-                if chapter_template and len(self.info.custom_name_prefix):
-                    chapter_template = _prefix_outtmpl_basename(
-                        chapter_template, self.info.custom_name_prefix)
-                ytdl_params['outtmpl']['chapter'] = chapter_template
-                if 'postprocessors' not in ytdl_params:
-                    ytdl_params['postprocessors'] = []
-                ytdl_params['postprocessors'].append({
-                    'key': 'FFmpegSplitChapters',
-                    'force_keyframes': False
-                })
-
-            clip_start = getattr(self.info, 'clip_start', None)
-            clip_end = getattr(self.info, 'clip_end', None)
-            if clip_start is not None or clip_end is not None:
-                start = float(clip_start) if clip_start is not None else 0.0
-                end = float(clip_end) if clip_end is not None else float('inf')
-                ytdl_params['download_ranges'] = yt_dlp.utils.download_range_func(
-                    None,
-                    [(start, end)],
-                )
 
             ret = self._make_youtube_dl(ytdl_params).download([self.info.url])
             if ret == 0:
@@ -1175,6 +1076,9 @@ class Download:
                 msg = '\n'.join(ytdl_logger.warnings) or f'yt-dlp failed with exit code {ret}'
                 self.status_queue.put({'status': 'error', 'msg': msg})
             log.info(f"Finished download for: {self.info.title}")
+        except AlreadyDownloaded as exc:
+            log.info(f"{self.info.title} is already in the download folder: {exc.path}")
+            self.status_queue.put({'status': 'finished', 'filename': exc.path})
         except yt_dlp.utils.YoutubeDLError as exc:
             log.error(f"Download error for {self.info.title}: {str(exc)}")
             self.status_queue.put({'status': 'error', 'msg': ytdl_logger.failure_message(str(exc))})
@@ -1259,6 +1163,10 @@ class Download:
         log.info(f"Closing download process for: {self.info.title}")
         try:
             if self.started():
+                if self.running():
+                    # Killed a moment ago. Its file name and working folder can
+                    # only be given up once it is really gone.
+                    self.proc.join(2)
                 self.proc.close()
         except ValueError:
             # Process.close() refuses a process that is still running, which
@@ -1267,6 +1175,10 @@ class Download:
             log.warning(f"Download process for {self.info.title} was still running at close")
         finally:
             self.status_queue = None
+            if not self.running():
+                self._remove_working_dir()
+                if self.claims is not None:
+                    self.claims.release_all()
 
     def running(self):
         try:
@@ -1556,6 +1468,9 @@ class DownloadQueue:
             thread_name_prefix="dl",
         )
         self.done.load()
+        # File names claimed by running downloads; empty at every start.
+        self._claims_dir = tempfile.mkdtemp(prefix='playlist-downloader-names-')
+        shutil.rmtree(os.path.join(self.config.TEMP_DIR, WORKING_DIR_NAME), ignore_errors=True)
         self._add_generation = 0
         # URLs canceled while a top-level add was in flight, so a playlist
         # still being expanded skips them. Kept until the last in-flight add
@@ -1582,10 +1497,12 @@ class DownloadQueue:
             await self.__import_saved(v, False)
 
     async def __import_saved(self, info, auto_start):
-        # A saved download can stop being addable across a restart (its folder
-        # was removed, or CUSTOM_DIRS was switched off). Dropping it would lose
-        # it without a trace, so keep it as a failed entry the user can see
-        # and retry once the folder is usable again.
+        # Saved by an earlier version, it can carry any options. Whether it was
+        # queued or pending is not one of them: auto_start says that.
+        self._fixed_options().apply_to(info)
+        # A saved download can stop being addable across a restart. Dropping it
+        # would lose it without a trace, so keep it as a failed entry the user
+        # can see and retry.
         error = await self.__add_download(info, auto_start)
         if error is not None:
             log.warning(f'could not restore download {info.url}: {error["msg"]}')
@@ -1680,13 +1597,7 @@ class DownloadQueue:
         try:
             entry = await asyncio.get_running_loop().run_in_executor(
                 None,
-                partial(
-                    self.__extract_info,
-                    url,
-                    getattr(info, 'ytdl_options_presets', None),
-                    getattr(info, 'ytdl_options_overrides', {}) or {},
-                    video_password=getattr(info, 'video_password', None),
-                ),
+                partial(self.__extract_info, url),
             )
         except Exception as exc:
             # Treat all probe failures (transient network blips, rate limits,
@@ -1814,29 +1725,19 @@ class DownloadQueue:
             log.debug(f'Auto-clearing completed download: {url}')
             await self.clear([url])
 
-    def _build_ytdl_options(self, ytdl_options_presets=None, ytdl_options_overrides=None, video_password=None):
-        """Merge global options, presets (in order), and per-download overrides."""
-        opts = dict(self.config.YTDL_OPTIONS)
-        opts.update(merge_ytdl_option_layers(
-            ytdl_options_presets, ytdl_options_overrides, self.config.YTDL_OPTIONS_PRESETS,
-            allow_overrides=self.config.ALLOW_YTDL_OPTIONS_OVERRIDES,
-        ))
+    def _build_ytdl_options(self):
+        """The operator's YTDL_OPTIONS, including the uploaded cookies file."""
         # A deep copy: YoutubeDL writes its own defaults into nested option
-        # dicts such as outtmpl in place. Sharing them with the config let the
-        # first extraction plant yt-dlp's "%(title)s [%(id)s].%(ext)s" in
-        # YTDL_OPTIONS (or a preset), where it then beat OUTPUT_TEMPLATE in
-        # every later download.
-        opts = copy.deepcopy(opts)
-        if video_password:
-            # The dedicated field always wins over a "videopassword" that a
-            # preset or override might also set — it's the only place this key
-            # gets injected, so this is the sole point of precedence.
-            opts['videopassword'] = video_password
-        return opts
+        # dicts in place, which would otherwise change the configuration.
+        return copy.deepcopy(self.config.YTDL_OPTIONS)
 
-    def __extract_info(self, url, ytdl_options_presets=None, ytdl_options_overrides=None, logger=None, video_password=None):
+    def _fixed_options(self) -> DownloadOptions:
+        return DownloadOptions.fixed(
+            playlist_item_limit=self.config.DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT)
+
+    def __extract_info(self, url, logger=None):
         debug_logging = logging.getLogger().isEnabledFor(logging.DEBUG)
-        user_opts = self._build_ytdl_options(ytdl_options_presets, ytdl_options_overrides, video_password)
+        user_opts = self._build_ytdl_options()
         params = {
             **user_opts,
             'quiet': not debug_logging,
@@ -1849,10 +1750,8 @@ class DownloadQueue:
             # This is a classification pass, not a download. yt-dlp emits the
             # feed-level infojson/description/thumbnail from
             # __process_playlist_result without consulting `download`, so
-            # without this a writeinfojson user gets stray files here — in
-            # DOWNLOAD_DIR, under yt-dlp's pl_* names, even for an add that goes
-            # on to fail. __write_feed_metadata writes them properly once the
-            # feed is accepted. See issues #1040 and #660.
+            # without this a writeinfojson user gets stray files here, in
+            # DOWNLOAD_DIR, even for an add that goes on to fail.
             'allow_playlist_files': False,
         }
         if logger is not None:
@@ -1866,36 +1765,16 @@ class DownloadQueue:
                 closing_ydl(yt_dlp.YoutubeDL(params=params)) as ydl:
             return ydl.extract_info(url, download=False)
 
-    def __temp_dir_for(self, dldirectory):
-        """The temp directory for a download going to *dldirectory*.
-
-        yt-dlp takes a finished file at the temp path for this run's own output:
-        it skips the download and moves that file to the target. TEMP_DIR
-        defaults to the download directory, so a download into a subfolder
-        would claim a same-named file already finished in the root, report it
-        as done with the options it asked for, and move it out of the root
-        (#1140). When TEMP_DIR is a download root, a download keeps its temp
-        files in its own folder, as the yt-dlp CLI does without a temp path.
-        """
-        temp_dir = os.path.realpath(self.config.TEMP_DIR)
-        roots = {os.path.realpath(self.config.DOWNLOAD_DIR), os.path.realpath(self.config.AUDIO_DOWNLOAD_DIR)}
-        return dldirectory if temp_dir in roots else self.config.TEMP_DIR
-
     def __calc_download_path(self, download_type, folder):
         base_directory = self.config.AUDIO_DOWNLOAD_DIR if download_type == 'audio' else self.config.DOWNLOAD_DIR
         if folder:
-            if not self.config.CUSTOM_DIRS:
-                return None, {'status': 'error', 'msg': 'A folder for the download was specified but CUSTOM_DIRS is not true in the configuration.'}
+            # Only downloads from before this app had a single folder carry one.
             dldirectory = os.path.realpath(os.path.join(base_directory, folder))
             real_base_directory = os.path.realpath(base_directory)
             if not _is_within_directory(real_base_directory, dldirectory):
                 return None, {'status': 'error', 'msg': f'Folder "{folder}" must resolve inside the base download directory "{real_base_directory}"'}
             if _is_state_path(os.path.realpath(self.config.STATE_DIR), (real_base_directory,), dldirectory):
                 return None, {'status': 'error', 'msg': f'Folder "{folder}" is inside MeTube\'s state directory and cannot be used for downloads'}
-            if not os.path.isdir(dldirectory):
-                if not self.config.CREATE_CUSTOM_DIRS:
-                    return None, {'status': 'error', 'msg': f'Folder "{folder}" for download does not exist inside base directory "{real_base_directory}", and CREATE_CUSTOM_DIRS is not true in the configuration.'}
-                os.makedirs(dldirectory, exist_ok=True)
         else:
             dldirectory = base_directory
         return dldirectory, None
@@ -1904,37 +1783,15 @@ class DownloadQueue:
         dldirectory, error_message = self.__calc_download_path(dl.download_type, dl.folder)
         if error_message is not None:
             return error_message
-        output = self.config.OUTPUT_TEMPLATE
-        output_chapter = self.config.OUTPUT_TEMPLATE_CHAPTER
-        entry = getattr(dl, 'entry', None)
-        feed_item = entry is not None and (
-            entry.get('playlist_index') is not None or entry.get('channel_index') is not None
-        )
-        if entry is not None and entry.get('playlist_index') is not None:
-            if len(self.config.OUTPUT_TEMPLATE_PLAYLIST):
-                output = self.config.OUTPUT_TEMPLATE_PLAYLIST
-            sanitized = {k: _sanitize_path_component(v) for k, v in entry.items()}
-            output = _resolve_outtmpl_fields(output, sanitized, ('playlist',))
-        if entry is not None and entry.get('channel_index') is not None:
-            if len(self.config.OUTPUT_TEMPLATE_CHANNEL):
-                output = self.config.OUTPUT_TEMPLATE_CHANNEL
-            sanitized = {k: _sanitize_path_component(v) for k, v in entry.items()}
-            output = _resolve_outtmpl_fields(output, sanitized, ('channel',))
-        if len(dl.custom_name_prefix):
-            if feed_item:
-                output = _prefix_outtmpl_basename(output, dl.custom_name_prefix)
-            else:
-                output = _join_prefix(dl.custom_name_prefix, output)
-        ytdl_options = self._build_ytdl_options(
-            getattr(dl, 'ytdl_options_presets', None),
-            getattr(dl, 'ytdl_options_overrides', {}) or {},
-            getattr(dl, 'video_password', None),
-        )
+        ytdl_options = self._build_ytdl_options()
         playlist_item_limit = getattr(dl, 'playlist_item_limit', 0)
         if playlist_item_limit > 0:
             log.info(f'playlist limit is set. Processing only first {playlist_item_limit} entries')
             ytdl_options['playlistend'] = playlist_item_limit
-        download = Download(dldirectory, self.__temp_dir_for(dldirectory), output, output_chapter, dl.quality, dl.format, ytdl_options, dl, allow_private=self.config.ALLOW_PRIVATE_ADDRESSES, state_dir=self.config.STATE_DIR)
+        download = Download(
+            dldirectory, self.config.TEMP_DIR, dl.quality, dl.format, ytdl_options, dl,
+            allow_private=self.config.ALLOW_PRIVATE_ADDRESSES, state_dir=self.config.STATE_DIR,
+            claims_dir=self._claims_dir)
         is_upcoming = (
             getattr(dl, 'live_status', None) == 'is_upcoming'
             or getattr(dl, 'status', None) == 'scheduled'
@@ -1949,89 +1806,6 @@ class DownloadQueue:
         else:
             await self.pending.put(download)
         await self.notifier.added(dl)
-
-    def __write_feed_metadata_sync(self, entry, etype, download_type, folder,
-                                   ytdl_options_presets, ytdl_options_overrides, video_password=None):
-        """Write the feed-level .info.json/description/thumbnail for a playlist
-        or channel add, using the same output template its items will use.
-
-        yt-dlp produces these from __process_playlist_result, which ignores
-        ``download`` — so they used to fall out of the classification pass with
-        yt-dlp's own pl_* names, in DOWNLOAD_DIR, ignoring the download's folder
-        (issue #1040) and with no way to steer them (issue #660). Doing it here
-        instead means the feed type is already known, so the file lands beside
-        the items rather than in a differently-named sibling directory.
-
-        Re-runs yt-dlp on a copy of the feed with no entries: that reaches the
-        playlist-file writing without re-extracting anything or touching
-        yt-dlp's private write helpers.
-        """
-        user_opts = self._build_ytdl_options(ytdl_options_presets, ytdl_options_overrides, video_password)
-        wants = ('writeinfojson', 'writedescription', 'writethumbnail', 'write_all_thumbnails')
-        if not any(user_opts.get(key) for key in wants):
-            return
-        # An explicit allow_playlist_files=false is the user asking for exactly
-        # this to not happen.
-        if user_opts.get('allow_playlist_files') is False:
-            return
-
-        dldirectory, error_message = self.__calc_download_path(download_type, folder)
-        if error_message is not None:
-            return
-
-        template = (
-            self.config.OUTPUT_TEMPLATE_CHANNEL if etype == 'channel'
-            else self.config.OUTPUT_TEMPLATE_PLAYLIST
-        ) or self.config.OUTPUT_TEMPLATE
-
-        debug_logging = logging.getLogger().isEnabledFor(logging.DEBUG)
-        params = {
-            **user_opts,
-            'quiet': not debug_logging,
-            'verbose': debug_logging,
-            'no_color': True,
-            'skip_download': True,
-            'extract_flat': True,
-            'allow_playlist_files': True,
-            'paths': {"home": dldirectory, "temp": self.config.TEMP_DIR},
-            # Feed-level keys only; per-item names are resolved by __add_download.
-            'outtmpl': {
-                'pl_infojson': template,
-                'pl_thumbnail': template,
-                'pl_description': template,
-            },
-        }
-        imp = user_opts.get('impersonate')
-        if imp is not None:
-            params['impersonate'] = yt_dlp.networking.impersonate.ImpersonateTarget.from_str(imp)
-
-        # A copy: process_ie_result mutates entries/requested_entries, and the
-        # caller still needs the real feed dict to queue the items.
-        feed = {k: v for k, v in entry.items() if k != 'entries'}
-        feed['entries'] = []
-        # The feed's own title/channel fill the template here unsanitised, so
-        # the same containment check as the item downloads has to apply. And
-        # this is the main process, outside the download subprocess's socket
-        # guard, fetching a thumbnail URL the feed chose and saving the response
-        # where /download serves it — so it gets that guard, for this thread.
-        with extraction_guard(self.config, user_opts), closing_ydl(_ConfinedYoutubeDL(
-            params=params, allowed_roots=(dldirectory, self.config.TEMP_DIR),
-            state_dir=self.config.STATE_DIR,
-        )) as ydl:
-            ydl.process_ie_result(feed, download=False)
-
-    async def __write_feed_metadata(self, entry, etype, options: DownloadOptions):
-        try:
-            await asyncio.get_running_loop().run_in_executor(
-                None,
-                partial(
-                    self.__write_feed_metadata_sync, entry, etype, options.download_type, options.folder,
-                    options.ytdl_options_presets, options.ytdl_options_overrides, options.video_password,
-                ),
-            )
-        except Exception as exc:
-            # Supplemental output must never fail the add.
-            log.warning(f'Could not write {etype} metadata files: {exc}')
 
     async def __add_entry(self, entry, options: DownloadOptions, already, _add_gen=None, retry_entry=None):
         if not entry:
@@ -2068,7 +1842,6 @@ class DownloadQueue:
                 entries = list(entries)
             total_entries = len(entries)
             log.info(f'{etype} detected with {total_entries} entries')
-            await self.__write_feed_metadata(entry, etype, options)
             results = []
             playlist_item_limit = options.playlist_item_limit
             if playlist_item_limit > 0:
@@ -2120,8 +1893,7 @@ class DownloadQueue:
             )
             error = await self.__add_download(dl, options.auto_start)
             if error is not None:
-                # Must not read as success: a subscription marks an entry seen
-                # when its add succeeds, and would never offer it again.
+                # Must not read as success.
                 return error
             return {'status': 'ok'}
         return {'status': 'error', 'msg': f'Unsupported resource "{etype}"'}
@@ -2144,6 +1916,10 @@ class DownloadQueue:
         download = Download.record(info)
         await self.done.put(download)
         await self.notifier.completed(info)
+
+    async def add_music(self, url):
+        """Queue *url* with the fixed settings: what every route that adds songs calls."""
+        return await self.add(url, self._fixed_options())
 
     async def add(self, url, options: DownloadOptions, *, already=None, _add_gen=None, retry_entry=None):
         if already is not None:
@@ -2170,11 +1946,10 @@ class DownloadQueue:
         # SSRF guard: reject non-http(s) schemes and hosts resolving to
         # internal/loopback/link-local/metadata addresses before yt-dlp fetches
         # anything. run_in_executor because validate_url may perform a DNS lookup.
-        # The merged options decide the proxy, same as the connect-time guard
+        # YTDL_OPTIONS decide the proxy, same as the connect-time guard
         # reads `proxy` from them — a proxied fetch resolves at the proxy, so
         # the address check is skipped rather than leaking the hostname here.
-        proxies = download_proxies(self._build_ytdl_options(
-            options.ytdl_options_presets, options.ytdl_options_overrides, options.video_password))
+        proxies = download_proxies(self._build_ytdl_options())
         url_error = await asyncio.get_running_loop().run_in_executor(
             None, partial(validate_url, url,
                           allow_private=self.config.ALLOW_PRIVATE_ADDRESSES,
@@ -2187,9 +1962,7 @@ class DownloadQueue:
         try:
             entry = await asyncio.get_running_loop().run_in_executor(
                 None,
-                partial(self.__extract_info, url, options.ytdl_options_presets,
-                        options.ytdl_options_overrides, extract_logger,
-                        video_password=options.video_password),
+                partial(self.__extract_info, url, extract_logger),
             )
         except yt_dlp.utils.YoutubeDLError as exc:
             msg = str(exc)
@@ -2218,21 +1991,9 @@ class DownloadQueue:
         if info.status != 'error':
             return {'status': 'error', 'msg': 'Only failed downloads can be retried.'}
 
-        # The stored options were validated by parse_download_options when the
-        # download was first submitted, but the configuration can have changed
-        # since. Re-apply the same gates here so a retry can't resurrect
-        # overrides or presets the current configuration no longer allows.
-        options = DownloadOptions.from_info(
-            info,
-            auto_start=True,
-            ytdl_options_overrides=(
-                info.ytdl_options_overrides if self.config.ALLOW_YTDL_OPTIONS_OVERRIDES else {}
-            ),
-            ytdl_options_presets=[
-                p for p in info.ytdl_options_presets if p in self.config.YTDL_OPTIONS_PRESETS
-            ],
-        )
-        return await self.add(info.url, options, retry_entry=info.entry)
+        # The stored options may be from before they were fixed (a video, a
+        # clip, another format), so none of them carry over.
+        return await self.add(info.url, self._fixed_options(), retry_entry=info.entry)
 
     async def add_entry(self, entry, options: DownloadOptions):
         normalized_entry = copy.deepcopy(entry) if isinstance(entry, dict) else entry
@@ -2268,7 +2029,7 @@ class DownloadQueue:
             # Track URL so an add still expanding a playlist won't re-queue it.
             # Only while one is running: with none in flight there is nothing
             # to protect, and the URL would linger and silently swallow the
-            # next time a subscription or an add offered it.
+            # next add of it.
             if self._adds_in_flight:
                 self._canceled_urls.add(id)
             if self.pending.exists(id):
@@ -2350,3 +2111,4 @@ class DownloadQueue:
         # queued write is the newest state and must reach disk before exit.
         for queue in (self.queue, self.pending, self.done):
             queue.close()
+        shutil.rmtree(self._claims_dir, ignore_errors=True)

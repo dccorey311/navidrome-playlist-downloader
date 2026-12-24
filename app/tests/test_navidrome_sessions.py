@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from app.sessions import LoginRateLimiter, SessionStore
-from app.subsonic import Credentials
+from navidrome.sessions import LoginRateLimiter, SessionStore
+from navidrome.subsonic import Credentials
 
 
 class Clock:

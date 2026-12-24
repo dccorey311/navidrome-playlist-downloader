@@ -14,17 +14,13 @@ import socketio
 import logging
 import json
 import mimetypes
-import pathlib
 import re
-import time
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from watchfiles import awatch
 
 import bg_tasks
-import format_catalog
 from ytdl import DownloadQueueNotifier, DownloadQueue, Download
-from download_options import DownloadOptions
-from subscriptions import SubscriptionManager, SubscriptionNotifier, SubscriptionInfo, browse_playlist, coerce_optional_bool
+from feeds import browse_playlist
 from yt_dlp.version import __version__ as yt_dlp_version
 
 log = logging.getLogger('main')
@@ -75,29 +71,15 @@ class Config:
         'AUDIO_DOWNLOAD_DIR': '%%DOWNLOAD_DIR',
         'TEMP_DIR': '%%DOWNLOAD_DIR',
         'DOWNLOAD_DIRS_INDEXABLE': 'false',
-        'CUSTOM_DIRS': 'true',
-        'CREATE_CUSTOM_DIRS': 'true',
-        'CUSTOM_DIRS_EXCLUDE_REGEX': r'(^|/)[.@].*$',
-        'DEFAULT_FOLDER': '',
         'DELETE_FILE_ON_TRASHCAN': 'false',
         'STATE_DIR': '.',
         'URL_PREFIX': '',
         'PUBLIC_HOST_URL': 'download/',
         'PUBLIC_HOST_AUDIO_URL': 'audio_download/',
-        'OUTPUT_TEMPLATE': '%(title)s.%(ext)s',
-        'OUTPUT_TEMPLATE_CHAPTER': '%(title)s - %(section_number)02d - %(section_title)s.%(ext)s',
-        'OUTPUT_TEMPLATE_PLAYLIST': '%(playlist_title)s/%(title)s.%(ext)s',
-        'OUTPUT_TEMPLATE_CHANNEL': '%(channel)s/%(title)s.%(ext)s',
         'DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT' : '0',
-        'SUBSCRIPTION_DEFAULT_CHECK_INTERVAL': '60',
-        'SUBSCRIPTION_SCAN_PLAYLIST_END': '50',
-        'SUBSCRIPTION_MAX_SEEN_IDS': '50000',
         'CLEAR_COMPLETED_AFTER': '0',
         'YTDL_OPTIONS': '{}',
         'YTDL_OPTIONS_FILE': '',
-        'YTDL_OPTIONS_PRESETS': '{}',
-        'YTDL_OPTIONS_PRESETS_FILE': '',
-        'ALLOW_YTDL_OPTIONS_OVERRIDES': 'false',
         'ALLOW_PRIVATE_ADDRESSES': 'false',
         'CORS_ALLOWED_ORIGINS': '',
         'ROBOTS_TXT': '',
@@ -107,14 +89,14 @@ class Config:
         'CERTFILE': '',
         'KEYFILE': '',
         'BASE_DIR': '',
-        'DEFAULT_THEME': 'auto',
+        'DEFAULT_THEME': 'dark',
         'MAX_CONCURRENT_DOWNLOADS': '3',
         'LOGLEVEL': 'INFO',
         'ENABLE_ACCESSLOG': 'false',
         'YTDL_NIGHTLY_UPDATE_TIME': '',
     }
 
-    _BOOLEAN = ('DOWNLOAD_DIRS_INDEXABLE', 'CUSTOM_DIRS', 'CREATE_CUSTOM_DIRS', 'HTTPS', 'ENABLE_ACCESSLOG', 'ALLOW_YTDL_OPTIONS_OVERRIDES', 'ALLOW_PRIVATE_ADDRESSES')
+    _BOOLEAN = ('DOWNLOAD_DIRS_INDEXABLE', 'HTTPS', 'ENABLE_ACCESSLOG', 'ALLOW_PRIVATE_ADDRESSES')
 
     def __init__(self):
         for k, v in self._DEFAULTS.items():
@@ -159,12 +141,7 @@ class Config:
         if not self.URL_PREFIX.endswith('/'):
             self.URL_PREFIX += '/'
 
-        # Strip trailing slashes from the download directories. get_custom_dirs()
-        # builds the folder dropdown by removing the base path as a prefix from
-        # each subdirectory, and the base directory's own path does not carry the
-        # trailing slash — so 'DOWNLOAD_DIR=/downloads/' failed to match itself
-        # and leaked 'downloads' into the dropdown as a bogus folder option.
-        # Runs after the '%%' indirection above so AUDIO_DOWNLOAD_DIR is resolved.
+        # Without trailing slashes, so paths can be compared.
         for attr in ('DOWNLOAD_DIR', 'AUDIO_DOWNLOAD_DIR', 'TEMP_DIR', 'STATE_DIR'):
             val = getattr(self, attr)
             if isinstance(val, str) and len(val) > 1 and val.endswith('/'):
@@ -182,23 +159,9 @@ class Config:
             if val and not val.endswith('/'):
                 setattr(self, attr, val + '/')
 
-        # DEFAULT_FOLDER only pre-fills the form's folder field, which the UI
-        # does not even show without CUSTOM_DIRS. Sending one anyway would fail
-        # every download on the server's own folder check, so drop it and say so
-        # rather than leaving the user with a form that cannot submit.
-        self.DEFAULT_FOLDER = self.DEFAULT_FOLDER.strip().strip('/')
-        if self.DEFAULT_FOLDER and not self.CUSTOM_DIRS:
-            log.warning(
-                'Ignoring DEFAULT_FOLDER "%s" because CUSTOM_DIRS is not enabled',
-                self.DEFAULT_FOLDER,
-            )
-            self.DEFAULT_FOLDER = ''
-
         # Convert relative addresses to absolute addresses to prevent the failure of file address comparison
         if self.YTDL_OPTIONS_FILE and self.YTDL_OPTIONS_FILE.startswith('.'):
             self.YTDL_OPTIONS_FILE = str(Path(self.YTDL_OPTIONS_FILE).resolve())
-        if self.YTDL_OPTIONS_PRESETS_FILE and self.YTDL_OPTIONS_PRESETS_FILE.startswith('.'):
-            self.YTDL_OPTIONS_PRESETS_FILE = str(Path(self.YTDL_OPTIONS_PRESETS_FILE).resolve())
 
         if self.YTDL_NIGHTLY_UPDATE_TIME and not _NIGHTLY_TIME_RE.match(self.YTDL_NIGHTLY_UPDATE_TIME):
             log.error(
@@ -226,33 +189,14 @@ class Config:
                 self.DEFAULT_THEME)
             sys.exit(1)
 
-        # Compiled once here: get_custom_dirs() runs inside every Socket.IO
-        # connect, where a bad pattern used to raise on each one and leave the
-        # client without its folder list.
-        try:
-            self.CUSTOM_DIRS_EXCLUDE_RE = (
-                re.compile(self.CUSTOM_DIRS_EXCLUDE_REGEX) if self.CUSTOM_DIRS_EXCLUDE_REGEX else None
-            )
-        except re.error as exc:
-            log.error(
-                'Environment variable "CUSTOM_DIRS_EXCLUDE_REGEX" is not a valid regular expression '
-                '("%s"): %s', self.CUSTOM_DIRS_EXCLUDE_REGEX, exc)
-            sys.exit(1)
-
         self._validate_int('MAX_CONCURRENT_DOWNLOADS', minimum=1)
         self._validate_int('PORT', minimum=1, maximum=65535)
         self._validate_int('CLEAR_COMPLETED_AFTER', minimum=0)
         self._validate_int('DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT', minimum=0)
-        self._validate_int('SUBSCRIPTION_DEFAULT_CHECK_INTERVAL', minimum=1)
-        self._validate_int('SUBSCRIPTION_SCAN_PLAYLIST_END', minimum=1)
-        self._validate_int('SUBSCRIPTION_MAX_SEEN_IDS', minimum=1)
 
         self._runtime_overrides = {}
 
         success,_ = self.load_ytdl_options()
-        if not success:
-            sys.exit(1)
-        success,_ = self.load_ytdl_option_presets()
         if not success:
             sys.exit(1)
 
@@ -287,15 +231,8 @@ class Config:
     # Keys sent to the browser. Sensitive or server-only keys (YTDL_OPTIONS,
     # paths, TLS config, etc.) are intentionally excluded.
     _FRONTEND_KEYS = (
-        'CUSTOM_DIRS',
-        'CREATE_CUSTOM_DIRS',
-        'DEFAULT_FOLDER',
-        'OUTPUT_TEMPLATE_CHAPTER',
         'PUBLIC_HOST_URL',
         'PUBLIC_HOST_AUDIO_URL',
-        'DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT',
-        'SUBSCRIPTION_DEFAULT_CHECK_INTERVAL',
-        'ALLOW_YTDL_OPTIONS_OVERRIDES',
         'DELETE_FILE_ON_TRASHCAN',
     )
 
@@ -345,37 +282,6 @@ class Config:
         self._apply_runtime_overrides()
         return (True, '')
 
-    def load_ytdl_option_presets(self) -> tuple[bool, str]:
-        try:
-            self.YTDL_OPTIONS_PRESETS = self._env_json('YTDL_OPTIONS_PRESETS')
-            assert isinstance(self.YTDL_OPTIONS_PRESETS, dict)
-            assert all(isinstance(name, str) and isinstance(options, dict) for name, options in self.YTDL_OPTIONS_PRESETS.items())
-        except (json.decoder.JSONDecodeError, AssertionError):
-            msg = 'Environment variable YTDL_OPTIONS_PRESETS is invalid'
-            log.error(msg)
-            return (False, msg)
-
-        if not self.YTDL_OPTIONS_PRESETS_FILE:
-            return (True, '')
-
-        log.info(f'Loading yt-dlp option presets from "{self.YTDL_OPTIONS_PRESETS_FILE}"')
-        if not os.path.exists(self.YTDL_OPTIONS_PRESETS_FILE):
-            msg = f'File "{self.YTDL_OPTIONS_PRESETS_FILE}" not found'
-            log.error(msg)
-            return (False, msg)
-        try:
-            with open(self.YTDL_OPTIONS_PRESETS_FILE) as json_data:
-                opts = json.load(json_data)
-            assert isinstance(opts, dict)
-            assert all(isinstance(name, str) and isinstance(options, dict) for name, options in opts.items())
-        except (json.decoder.JSONDecodeError, AssertionError):
-            msg = 'YTDL_OPTIONS_PRESETS_FILE contents is invalid'
-            log.error(msg)
-            return (False, msg)
-
-        self.YTDL_OPTIONS_PRESETS.update(opts)
-        return (True, '')
-
 config = Config()
 # Align root logger level with Config (keeps a single source of truth).
 # This re-applies the log level after Config loads, in case LOGLEVEL was
@@ -385,7 +291,7 @@ logging.getLogger().setLevel(parseLogLevel(str(config.LOGLEVEL)) or logging.INFO
 class ObjectSerializer(json.JSONEncoder):
     def default(self, obj):
         # Prefer an explicit client-facing view when the object provides one
-        # (e.g. DownloadInfo / SubscriptionInfo) so server-only or bulky fields
+        # (e.g. DownloadInfo) so server-only or bulky fields
         # are never broadcast to browser clients.
         to_public = getattr(obj, 'to_public_dict', None)
         if callable(to_public):
@@ -557,221 +463,25 @@ if '*' in _cors_origins and len(_cors_origins) > 1:
 sio = socketio.AsyncServer(cors_allowed_origins=_socketio_origin_allowed)
 sio.attach(app, socketio_path=config.URL_PREFIX + 'socket.io')
 routes = web.RouteTableDef()
-def _parse_ytdl_options_overrides(value, *, enabled: bool) -> dict:
-    if value is None or value == '':
-        return {}
-
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except json.JSONDecodeError as exc:
-            raise web.HTTPBadRequest(reason='ytdl_options_overrides must be valid JSON') from exc
-
-    if not isinstance(value, dict):
-        raise web.HTTPBadRequest(reason='ytdl_options_overrides must be a JSON object')
-
-    if value and not enabled:
-        raise web.HTTPBadRequest(reason='ytdl_options_overrides are disabled')
-
-    return value
 
 
-_YOUTUBE_T_COMPACT_RE = re.compile(
-    r'^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)(?:s)?)?$',
-    re.IGNORECASE,
-)
+def _strip_timestamp(url: str) -> str:
+    """*url* without YouTube's ``t=``, which says where to start playing.
 
-
-def _parse_youtube_t_compact(value: str) -> float | None:
-    """Parse YouTube-style ``t`` values: ``885``, ``885s``, ``14m45s``, ``1h2m3s``."""
-    v = value.strip()
-    if not v:
-        return None
-    if re.fullmatch(r'-?\d+(\.\d+)?', v):
-        sec = float(v)
-        return sec if sec >= 0 else None
-    m = _YOUTUBE_T_COMPACT_RE.match(v)
-    if m and any(m.groups()):
-        hours = int(m.group(1) or 0)
-        minutes = int(m.group(2) or 0)
-        seconds = int(m.group(3) or 0)
-        total = hours * 3600 + minutes * 60 + seconds
-        return float(total) if total >= 0 else None
-    return None
-
-
-def _parse_clock_timestamp(s: str) -> float:
-    """Parse ``MM:SS``, ``H:MM:SS``, or single segment as seconds (with optional decimals)."""
-    part = s.strip()
-    if not part:
-        raise ValueError('empty timestamp')
-    segments = part.split(':')
-    if len(segments) > 3:
-        raise ValueError('too many segments')
-    try:
-        nums = [float(x) for x in segments]
-    except ValueError as exc:
-        raise ValueError('invalid number') from exc
-    if any(x < 0 for x in nums):
-        raise ValueError('negative segment')
-    if len(segments) == 1:
-        return nums[0]
-    if len(segments) == 2:
-        return nums[0] * 60 + nums[1]
-    return nums[0] * 3600 + nums[1] * 60 + nums[2]
-
-
-def _parse_clip_timestamp_value(value) -> float:
-    """Coerce a clip boundary from JSON to seconds (non-negative)."""
-    if isinstance(value, bool):
-        raise web.HTTPBadRequest(reason='clip timestamp must be a number or string')
-    if isinstance(value, (int, float)):
-        if value < 0:
-            raise web.HTTPBadRequest(reason='clip timestamp must be non-negative')
-        return float(value)
-    s = str(value).strip()
-    if not s:
-        raise web.HTTPBadRequest(reason='clip timestamp cannot be empty')
-    if ':' in s:
-        try:
-            return _parse_clock_timestamp(s)
-        except ValueError as exc:
-            raise web.HTTPBadRequest(reason='invalid clip timestamp format') from exc
-    compact = _parse_youtube_t_compact(s)
-    if compact is not None:
-        return compact
-    raise web.HTTPBadRequest(reason='invalid clip timestamp format')
-
-
-def _optional_clip_field(raw) -> float | None:
-    if raw is None:
-        return None
-    if isinstance(raw, str) and not raw.strip():
-        return None
-    return _parse_clip_timestamp_value(raw)
-
-
-def _clip_field_provided_in_post(raw) -> bool:
-    if raw is None:
-        return False
-    if isinstance(raw, str) and not raw.strip():
-        return False
-    return True
-
-
-def _extract_t_query_from_url(url: str) -> tuple[str, float | None]:
-    """If ``t=`` is present and parseable, return URL without ``t`` and start seconds.
-
-    Restricted to YouTube hosts: ``t`` is a generic query parameter name that
-    other sites may use for unrelated purposes, so rewriting it there would
-    silently mutate the URL and inject a bogus clip start.
+    A song is always downloaded whole. Only for YouTube hosts: ``t`` is a
+    generic parameter name that means something else on other sites.
     """
     try:
         parsed = urlparse(url)
-        params = parse_qs(parsed.query)
-    except Exception:
-        return url, None
+        params = parse_qs(parsed.query, keep_blank_values=True)
+    except ValueError:
+        return url
     host = (parsed.hostname or '').lower()
-    if not (host in ('youtu.be', 'youtube.com') or host.endswith('.youtube.com')):
-        return url, None
-    t_values = params.get('t')
-    if not t_values:
-        return url, None
-    start = _parse_youtube_t_compact(t_values[0])
-    if start is None:
-        return url, None
-    filtered = {k: v for k, v in params.items() if k != 't'}
-    new_query = urlencode(filtered, doseq=True)
-    cleaned = urlunparse((
-        parsed.scheme,
-        parsed.netloc,
-        parsed.path,
-        parsed.params,
-        new_query,
-        parsed.fragment,
-    ))
-    return cleaned, float(start)
+    if 't' not in params or not (host in ('youtu.be', 'youtube.com') or host.endswith('.youtube.com')):
+        return url
+    del params['t']
+    return urlunparse(parsed._replace(query=urlencode(params, doseq=True)))
 
-
-def _parse_ytdl_options_presets(post: dict) -> list[str]:
-    """Normalize preset names from add/subscribe body; supports list or legacy singular string."""
-    raw = post.get('ytdl_options_presets')
-    if raw is None:
-        raw = post.get('ytdl_options_preset')
-    if raw is None:
-        return []
-    if isinstance(raw, list):
-        return [str(x).strip() for x in raw if str(x).strip()]
-    if isinstance(raw, str):
-        s = raw.strip()
-        return [s] if s else []
-    raise web.HTTPBadRequest(
-        reason='ytdl_options_presets must be a JSON array of strings (or legacy ytdl_options_preset string)',
-    )
-
-
-def _require_configured_presets(names: list[str]) -> None:
-    for preset_name in names:
-        if preset_name not in config.YTDL_OPTIONS_PRESETS:
-            raise web.HTTPBadRequest(reason='ytdl_options_presets must only contain configured preset names')
-
-
-def _migrate_legacy_request(post: dict) -> dict:
-    """
-    BACKWARD COMPATIBILITY: Translate old API request schema into the new one.
-
-    Old API:
-      format (any/mp4/m4a/mp3/opus/wav/flac/thumbnail/captions)
-      quality
-      video_codec
-      subtitle_format (only when format=captions)
-
-    New API:
-      download_type (video/audio/captions/thumbnail)
-      codec
-      format
-      quality
-    """
-    if "download_type" in post:
-        return post
-
-    old_format = str(post.get("format") or "any").strip().lower()
-    old_quality = str(post.get("quality") or "best").strip().lower()
-    old_video_codec = str(post.get("video_codec") or "auto").strip().lower()
-
-    # 'auto' postdates the legacy API, where it never named an audio format.
-    if old_format in format_catalog.format_ids('audio') and old_format != 'auto':
-        post["download_type"] = "audio"
-        post["codec"] = "auto"
-        post["format"] = old_format
-    elif old_format == "thumbnail":
-        post["download_type"] = "thumbnail"
-        post["codec"] = "auto"
-        post["format"] = "jpg"
-        post["quality"] = "best"
-    elif old_format == "captions":
-        post["download_type"] = "captions"
-        post["codec"] = "auto"
-        post["format"] = str(post.get("subtitle_format") or "srt").strip().lower()
-        post["quality"] = "best"
-    else:
-        # old_format is usually any/mp4 (legacy video path)
-        post["download_type"] = "video"
-        post["codec"] = old_video_codec
-        if old_quality == "best_ios":
-            post["format"] = "ios"
-            post["quality"] = "best"
-        elif old_quality == "audio":
-            # Legacy "audio only" under video format maps to m4a audio.
-            post["download_type"] = "audio"
-            post["codec"] = "auto"
-            post["format"] = "m4a"
-            post["quality"] = "best"
-        else:
-            post["format"] = old_format
-            post["quality"] = old_quality
-
-    return post
 
 class Notifier(DownloadQueueNotifier):
     async def added(self, dl):
@@ -808,40 +518,6 @@ async def _shutdown_download_manager(app):
 
 app.on_startup.append(_download_queue_startup)
 app.on_cleanup.append(_shutdown_download_manager)
-
-
-class MetubeSubscriptionNotifier(SubscriptionNotifier):
-    async def subscription_added(self, sub: SubscriptionInfo):
-        log.info("Subscription added: %s", sub.name)
-        await sio.emit('subscription_added', serializer.encode(sub.to_public_dict()))
-
-    async def subscription_updated(self, sub: SubscriptionInfo):
-        await sio.emit('subscription_updated', serializer.encode(sub.to_public_dict()))
-
-    async def subscription_removed(self, sub_id: str):
-        log.info("Subscription removed: %s", sub_id)
-        await sio.emit('subscription_removed', serializer.encode(sub_id))
-
-    async def subscriptions_all(self, subs: list[SubscriptionInfo]):
-        await sio.emit('subscriptions_all', serializer.encode([s.to_public_dict() for s in subs]))
-
-
-submgr = SubscriptionManager(config, dqueue, MetubeSubscriptionNotifier())
-
-
-async def _shutdown_subscriptions(app):
-    submgr.close()
-
-
-app.on_cleanup.append(_shutdown_subscriptions)
-
-
-async def _subscription_loop_startup(app):
-    """aiohttp on_startup requires awaitable receivers; start_background_loop is sync."""
-    submgr.start_background_loop()
-
-
-app.on_startup.append(_subscription_loop_startup)
 
 
 async def _schedule_nightly_update() -> None:
@@ -942,212 +618,32 @@ async def _read_json_request(request: web.Request) -> dict:
     return post
 
 
-def _bool_field(post: dict, key: str, default: bool) -> bool:
-    """A boolean body field, also accepting the string and 0/1 spellings API
-    clients send. Absent, null or blank takes *default*; anything else that is
-    not a boolean is refused rather than read as truthy."""
-    value = post.get(key)
-    if value is None or (isinstance(value, str) and not value.strip()):
-        return default
-    try:
-        return coerce_optional_bool(value, default=default, field_name=key)
-    except ValueError as exc:
-        raise web.HTTPBadRequest(reason=str(exc)) from exc
-
-
-def _str_field(post: dict, key: str, default):
-    """A string body field: absent or null takes *default*, a non-string is refused."""
-    value = post.get(key)
-    if value is None:
-        return default
-    if not isinstance(value, str):
-        raise web.HTTPBadRequest(reason=f"'{key}' must be a string")
-    return value
-
-
-def _playlist_item_limit_field(post: dict) -> int:
-    value = post.get('playlist_item_limit')
-    if value is None:
-        value = config.DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT
-    if isinstance(value, bool):
-        raise web.HTTPBadRequest(reason='playlist_item_limit must be an integer')
-    try:
-        value = int(value)
-    except (TypeError, ValueError) as exc:
-        raise web.HTTPBadRequest(reason='playlist_item_limit must be an integer') from exc
-    if value < 0:
-        raise web.HTTPBadRequest(reason='playlist_item_limit must not be negative')
-    return value
-
-
-def parse_download_options(post: dict) -> tuple[str, DownloadOptions]:
-    """Validate an add/subscribe body into its URL and options; raise
-    HTTPBadRequest on invalid input."""
-    post = _migrate_legacy_request(dict(post))
+def _url_field(post: dict) -> str:
+    """The URL of a request: the only thing about a download a client decides."""
     url = post.get('url')
-    download_type = post.get('download_type')
-    codec = post.get('codec')
-    format = post.get('format')
-    quality = post.get('quality')
-    if not url or not quality or not download_type:
-        raise web.HTTPBadRequest(reason="missing 'url', 'download_type', or 'quality'")
-    url = str(url).strip()
-    folder = _str_field(post, 'folder', None)
-    custom_name_prefix = _str_field(post, 'custom_name_prefix', '')
-    playlist_item_limit = _playlist_item_limit_field(post)
-    auto_start = _bool_field(post, 'auto_start', True)
-    split_by_chapters = _bool_field(post, 'split_by_chapters', False)
-    sponsorblock = _bool_field(post, 'sponsorblock', False)
-    audio_tags = str(post.get('audio_tags') or format_catalog.choice_default('audio', 'audio_tags')).strip().lower()
-    chapter_template = _str_field(post, 'chapter_template', config.OUTPUT_TEMPLATE_CHAPTER)
-    subtitle_language = post.get('subtitle_language')
-    subtitle_mode = post.get('subtitle_mode')
-    ytdl_options_overrides = post.get('ytdl_options_overrides')
-    video_password = post.get('video_password')
-
-    if subtitle_language is None:
-        subtitle_language = format_catalog.choice_default('captions', 'subtitle_language')
-    if subtitle_mode is None:
-        subtitle_mode = format_catalog.choice_default('captions', 'subtitle_mode')
-    download_type = str(download_type).strip().lower()
-    codec = str(codec or format_catalog.choice_default('video', 'codec')).strip().lower()
-    format = str(format or '').strip().lower()
-    quality = str(quality).strip().lower()
-    subtitle_language = str(subtitle_language).strip()
-    subtitle_mode = str(subtitle_mode).strip()
-    ytdl_options_presets = _parse_ytdl_options_presets(post)
-    ytdl_options_overrides = _parse_ytdl_options_overrides(
-        ytdl_options_overrides,
-        enabled=config.ALLOW_YTDL_OPTIONS_OVERRIDES,
-    )
-    # Not stripped: passwords may legitimately contain leading/trailing spaces.
-    if video_password == '':
-        video_password = None
-    if video_password is not None and not isinstance(video_password, str):
-        raise web.HTTPBadRequest(reason='video_password must be a string')
-
-    _require_configured_presets(ytdl_options_presets)
-
-    try:
-        format_catalog.check_subtitle_language(subtitle_language)
-        format_catalog.check_subtitle_mode(subtitle_mode)
-        format_catalog.check_audio_tags(audio_tags)
-        codec, format, quality = format_catalog.resolve_selection(download_type, codec, format, quality)
-    except format_catalog.InvalidOption as exc:
-        raise web.HTTPBadRequest(reason=str(exc)) from exc
-
-    clip_start_raw = post.get('clip_start')
-    clip_end_raw = post.get('clip_end')
-    clip_start: float | None
-    clip_end: float | None
-    if download_type in ('captions', 'thumbnail'):
-        if _clip_field_provided_in_post(clip_start_raw) or _clip_field_provided_in_post(clip_end_raw):
-            raise web.HTTPBadRequest(
-                reason='clip_start and clip_end are only supported for video and audio downloads',
-            )
-        clip_start = None
-        clip_end = None
-    else:
-        cleaned_url, url_t = _extract_t_query_from_url(url)
-        if url_t is not None:
-            url = cleaned_url
-        explicit_start = _optional_clip_field(clip_start_raw)
-        explicit_end = _optional_clip_field(clip_end_raw)
-        explicit_start_provided = _clip_field_provided_in_post(clip_start_raw)
-        explicit_end_provided = _clip_field_provided_in_post(clip_end_raw)
-        if explicit_start_provided:
-            clip_start = explicit_start
-        elif explicit_end_provided:
-            clip_start = 0.0
-        elif url_t is not None:
-            clip_start = url_t
-        else:
-            clip_start = None
-        clip_end = explicit_end
-        if clip_end is not None and clip_start is None:
-            clip_start = 0.0
-        if clip_start is not None and clip_end is not None and clip_end <= clip_start:
-            raise web.HTTPBadRequest(reason='clip_end must be greater than clip_start')
-
-    return url, DownloadOptions(
-        download_type=download_type,
-        codec=codec,
-        format=format,
-        quality=quality,
-        folder=folder,
-        custom_name_prefix=custom_name_prefix,
-        playlist_item_limit=playlist_item_limit,
-        auto_start=auto_start,
-        split_by_chapters=split_by_chapters,
-        sponsorblock=sponsorblock,
-        audio_tags=audio_tags,
-        chapter_template=chapter_template,
-        subtitle_language=subtitle_language,
-        subtitle_mode=subtitle_mode,
-        ytdl_options_presets=ytdl_options_presets,
-        ytdl_options_overrides=ytdl_options_overrides,
-        clip_start=clip_start,
-        clip_end=clip_end,
-        video_password=video_password,
-    )
+    if not isinstance(url, str) or not url.strip():
+        raise web.HTTPBadRequest(reason="missing 'url'")
+    return _strip_timestamp(url.strip())
 
 
 @routes.post(config.URL_PREFIX + 'add')
 async def add(request):
     log.info("Received request to add download")
-    post = await _read_json_request(request)
-    try:
-        url, options = parse_download_options(post)
-    except web.HTTPBadRequest as e:
-        log.error("Bad request: %s", e.reason)
-        raise
-    log.info(
-        "Add download request: type=%s quality=%s format=%s has_folder=%s auto_start=%s",
-        options.download_type,
-        options.quality,
-        options.format,
-        bool(options.folder),
-        options.auto_start,
-    )
-    status = await dqueue.add(url, options)
+    # Any other field, such as the format or clip times an older client or a
+    # saved form still sends, is ignored rather than refused.
+    url = _url_field(await _read_json_request(request))
+    status = await dqueue.add_music(url)
     return web.Response(text=serializer.encode(status))
 
-
-@routes.get(config.URL_PREFIX + 'formats')
-async def formats(request):
-    """The download options /add accepts, with labels; see format_catalog."""
-    return web.Response(
-        text=serializer.encode(format_catalog.public_catalog()),
-        content_type='application/json',
-    )
 
 @routes.post(config.URL_PREFIX + 'browse')
 async def browse(request):
     """Flat-probe a playlist/channel URL and list its entries; queues nothing."""
-    post = await _read_json_request(request)
-    url = str(post.get('url') or '').strip()
-    if not url:
-        raise web.HTTPBadRequest(reason="missing 'url'")
-    ytdl_options_presets = _parse_ytdl_options_presets(post)
-    _require_configured_presets(ytdl_options_presets)
-    ytdl_options_overrides = _parse_ytdl_options_overrides(
-        post.get('ytdl_options_overrides'),
-        enabled=config.ALLOW_YTDL_OPTIONS_OVERRIDES,
-    )
-    playlist_item_limit = _playlist_item_limit_field(post)
-    log.info("Received request to browse playlist (item limit %s)", playlist_item_limit)
-    status = await browse_playlist(
-        config, url, playlist_item_limit, ytdl_options_presets, ytdl_options_overrides
-    )
+    url = _url_field(await _read_json_request(request))
+    log.info("Received request to browse a playlist")
+    status = await browse_playlist(config, url, config.DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT)
     return web.Response(text=serializer.encode(status))
 
-
-@routes.get(config.URL_PREFIX + 'presets')
-async def presets(request):
-    return web.Response(
-        text=serializer.encode({'presets': sorted(config.YTDL_OPTIONS_PRESETS.keys())}),
-        content_type='application/json',
-    )
 
 @routes.post(config.URL_PREFIX + 'cancel-add')
 async def cancel_add(request):
@@ -1165,105 +661,6 @@ async def retry(request):
     status = await dqueue.retry(_require_id(post))
     return web.Response(text=serializer.encode(status), content_type='application/json')
 
-
-@routes.post(config.URL_PREFIX + 'subscribe')
-async def subscribe(request):
-    post = await _read_json_request(request)
-    url, options = parse_download_options(post)
-    cic = post.get('check_interval_minutes')
-    if cic is None:
-        cic = config.SUBSCRIPTION_DEFAULT_CHECK_INTERVAL
-    try:
-        cic = int(cic)
-    except (TypeError, ValueError) as exc:
-        raise web.HTTPBadRequest(reason='check_interval_minutes must be an integer') from exc
-    if cic < 1:
-        raise web.HTTPBadRequest(reason='check_interval_minutes must be at least 1')
-    skip_subscriber_only = _bool_field(post, 'skip_subscriber_only', False)
-
-    # A t= timestamp in the URL means "start playing here" and parse_download_options
-    # turns it into a clip start, which is right for a one-off download of that video.
-    # A subscription URL is a channel or playlist, so a timestamp left on it says
-    # nothing about the videos it will yield — honour clip fields only when the
-    # caller supplied them explicitly, rather than silently clipping every future
-    # download. The t= param is still stripped from the stored URL.
-    clip_given = (
-        _clip_field_provided_in_post(post.get('clip_start'))
-        or _clip_field_provided_in_post(post.get('clip_end'))
-    )
-    if not clip_given:
-        options = options.replace(clip_start=None, clip_end=None)
-
-    result = await submgr.add_subscription(
-        url,
-        check_interval_minutes=cic,
-        download_type=options.download_type,
-        codec=options.codec,
-        format=options.format,
-        quality=options.quality,
-        folder=options.folder or '',
-        custom_name_prefix=options.custom_name_prefix,
-        auto_start=options.auto_start,
-        playlist_item_limit=options.playlist_item_limit,
-        split_by_chapters=options.split_by_chapters,
-        chapter_template=options.chapter_template,
-        subtitle_language=options.subtitle_language,
-        subtitle_mode=options.subtitle_mode,
-        ytdl_options_presets=list(options.ytdl_options_presets),
-        ytdl_options_overrides=options.ytdl_options_overrides,
-        sponsorblock=options.sponsorblock,
-        audio_tags=options.audio_tags,
-        title_regex=post.get('title_regex'),
-        skip_subscriber_only=skip_subscriber_only,
-        clip_start=options.clip_start,
-        clip_end=options.clip_end,
-    )
-    return web.Response(text=serializer.encode(result))
-
-
-@routes.get(config.URL_PREFIX + 'subscriptions')
-async def subscriptions_list(request):
-    return web.Response(text=serializer.encode([s.to_public_dict() for s in submgr.list_all()]))
-
-
-@routes.post(config.URL_PREFIX + 'subscriptions/update')
-async def subscriptions_update(request):
-    post = await _read_json_request(request)
-    sub_id = post.get('id')
-    if not sub_id:
-        raise web.HTTPBadRequest(reason='missing subscription id')
-    changes = {
-        k: v
-        for k, v in post.items()
-        if k != 'id'
-        and k in ('enabled', 'check_interval_minutes', 'name', 'folder', 'title_regex', 'skip_subscriber_only')
-    }
-    if not changes:
-        raise web.HTTPBadRequest(reason='no valid fields to update')
-    log.info("Subscription update requested for %s: %s", sub_id, sorted(changes.keys()))
-    result = await submgr.update_subscription(str(sub_id), changes)
-    return web.Response(text=serializer.encode(result))
-
-
-@routes.post(config.URL_PREFIX + 'subscriptions/delete')
-async def subscriptions_delete(request):
-    post = await _read_json_request(request)
-    ids = post.get('ids')
-    if not ids or not isinstance(ids, list):
-        raise web.HTTPBadRequest(reason='missing ids list')
-    result = await submgr.delete_subscriptions([str(i) for i in ids])
-    return web.Response(text=serializer.encode(result))
-
-
-@routes.post(config.URL_PREFIX + 'subscriptions/check')
-async def subscriptions_check(request):
-    post = await _read_json_request(request)
-    ids = post.get('ids')
-    if ids is not None and not isinstance(ids, list):
-        raise web.HTTPBadRequest(reason='ids must be a list')
-    log.info("Subscription check-now requested for ids=%s", ids if ids else "all-enabled")
-    result = await submgr.check_now([str(i) for i in ids] if ids else None)
-    return web.Response(text=serializer.encode(result))
 
 def _require_id(post: dict) -> str:
     id = post.get('id')
@@ -1416,22 +813,13 @@ async def history(request):
     return web.Response(text=serializer.encode(history))
 
 async def _emit_connect_finish(sid):
-    """Slow connect-finish events, dispatched off the connect-ACK path.
+    """The file-system part of the connect events, off the connect-ACK path.
 
     The socket.io connect ACK is sent only after the ``connect`` handler
-    returns, so any work awaited there delays the handshake. ``get_custom_dirs()``
-    runs ``path.glob('**/')`` over the whole download tree (over 100s on a
-    large library) and ``get_options_update_time()`` touches the filesystem;
-    emitting them inline kept the client stuck on "Connecting..." long past the
-    engine.io ping window. Both are therefore dispatched as a background task
-    after the handler has returned, so the ACK is immediate and the client
-    connects instantly, receiving the directory list a moment later.
+    returns, so work awaited there keeps the client on "Connecting...".
     """
-    loop = asyncio.get_running_loop()
-    if config.CUSTOM_DIRS:
-        dirs = await loop.run_in_executor(None, get_custom_dirs)
-        await sio.emit('custom_dirs', serializer.encode(dirs), to=sid)
     if config.YTDL_OPTIONS_FILE:
+        loop = asyncio.get_running_loop()
         options_update = await loop.run_in_executor(None, get_options_update_time)
         await sio.emit('ytdl_options_changed', serializer.encode(options_update), to=sid)
 
@@ -1447,63 +835,13 @@ async def connect(sid, environ):
     # reason. 'all' goes out first: the UI populates its state from it before
     # the finer-grained events that may follow.
     await sio.emit('all', serializer.encode(dqueue.get()), to=sid)
-    await sio.emit('subscriptions_all', serializer.encode([s.to_public_dict() for s in submgr.list_all()]), to=sid)
-    await sio.emit('formats', serializer.encode(format_catalog.public_catalog()), to=sid)
     await sio.emit('configuration', serializer.encode(config.frontend_safe()), to=sid)
-    # The slow directory / ytdl-options emits must NOT be awaited here: the
-    # connect ACK is sent only when this handler returns, so awaiting them
-    # would delay the handshake past the engine.io ping window. Dispatch them
+    # The slower ytdl-options emit must NOT be awaited here: the
+    # connect ACK is sent only when this handler returns, so awaiting it
+    # would delay the handshake past the engine.io ping window. Dispatch it
     # as a background task (strong-referenced, failures logged) so the ACK
     # goes out immediately.
     bg_tasks.create_task(_emit_connect_finish(sid), name=f"connect_finish_{sid}")
-
-_CUSTOM_DIRS_CACHE_TTL_SECONDS = 5
-# (key, time, value) of the last listing; a connect storm reuses it.
-_custom_dirs_cache = None
-
-
-def _list_subdirs(base: str) -> list[str]:
-    """Every directory under *base*, relative to it, minus the excluded ones.
-
-    '' (the base itself) comes first, and is listed even when the directory
-    is empty or does not exist yet. Paths are made relative with
-    Path.relative_to rather than by stripping *base* as a string prefix,
-    which with the default DOWNLOAD_DIR '.' also stripped the dot off
-    '.hidden', listing it as 'hidden' where the exclude pattern missed it.
-    """
-    root = pathlib.Path(base)
-    exclude = config.CUSTOM_DIRS_EXCLUDE_RE
-    dirs = ['']
-    for path in root.glob('**/'):
-        rel = path.relative_to(root).as_posix()
-        if rel == '.' or (exclude is not None and exclude.search(rel)):
-            continue
-        dirs.append(rel)
-    return dirs
-
-
-def get_custom_dirs():
-    global _custom_dirs_cache
-    now = time.monotonic()
-    key = (config.DOWNLOAD_DIR, config.AUDIO_DOWNLOAD_DIR, config.CUSTOM_DIRS_EXCLUDE_REGEX)
-    if (
-        _custom_dirs_cache is not None
-        and _custom_dirs_cache[0] == key
-        and now - _custom_dirs_cache[1] < _CUSTOM_DIRS_CACHE_TTL_SECONDS
-    ):
-        return _custom_dirs_cache[2]
-
-    download_dir = _list_subdirs(config.DOWNLOAD_DIR)
-    audio_download_dir = download_dir
-    if config.DOWNLOAD_DIR != config.AUDIO_DOWNLOAD_DIR:
-        audio_download_dir = _list_subdirs(config.AUDIO_DOWNLOAD_DIR)
-
-    result = {
-        "download_dir": download_dir,
-        "audio_download_dir": audio_download_dir
-    }
-    _custom_dirs_cache = (key, now, result)
-    return result
 
 @routes.get(config.URL_PREFIX)
 async def index(request):
@@ -1557,11 +895,6 @@ app.router.add_route('OPTIONS', config.URL_PREFIX + 'add', add_cors)
 app.router.add_route('OPTIONS', config.URL_PREFIX + 'browse', add_cors)
 app.router.add_route('OPTIONS', config.URL_PREFIX + 'cancel-add', add_cors)
 app.router.add_route('OPTIONS', config.URL_PREFIX + 'retry', add_cors)
-app.router.add_route('OPTIONS', config.URL_PREFIX + 'subscribe', add_cors)
-app.router.add_route('OPTIONS', config.URL_PREFIX + 'subscriptions', add_cors)
-app.router.add_route('OPTIONS', config.URL_PREFIX + 'subscriptions/update', add_cors)
-app.router.add_route('OPTIONS', config.URL_PREFIX + 'subscriptions/delete', add_cors)
-app.router.add_route('OPTIONS', config.URL_PREFIX + 'subscriptions/check', add_cors)
 app.router.add_route('OPTIONS', config.URL_PREFIX + 'upload-cookies', add_cors)
 app.router.add_route('OPTIONS', config.URL_PREFIX + 'delete-cookies', add_cors)
 

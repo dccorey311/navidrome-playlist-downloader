@@ -10,7 +10,6 @@ from app.dl_formats import (
     _normalize_subtitle_language,
     get_format,
     get_opts,
-    merge_ytdl_option_layers,
 )
 
 
@@ -161,41 +160,6 @@ class DlFormatsTests(unittest.TestCase):
     def test_normalize_subtitle_language_empty_defaults_en(self):
         self.assertEqual(_normalize_subtitle_language(""), "en")
         self.assertEqual(_normalize_subtitle_language("  "), "en")
-
-
-class MergeYtdlOptionLayersTests(unittest.TestCase):
-    def test_presets_applied_in_order_then_overrides(self):
-        presets_config = {
-            "a": {"x": 1, "y": 1},
-            "b": {"y": 2, "z": 2},
-        }
-        merged = merge_ytdl_option_layers(
-            ["a", "b"], {"z": 3, "w": 4}, presets_config, allow_overrides=True
-        )
-        # b overrides a's y; explicit overrides win over presets.
-        self.assertEqual(merged, {"x": 1, "y": 2, "z": 3, "w": 4})
-
-    def test_no_base_options_included(self):
-        # The helper only produces the preset/override layer, never base opts.
-        self.assertEqual(merge_ytdl_option_layers(None, None, {}, allow_overrides=True), {})
-
-    def test_unknown_preset_names_ignored(self):
-        self.assertEqual(
-            merge_ytdl_option_layers(["missing"], {"a": 1}, {}, allow_overrides=True), {"a": 1}
-        )
-
-    def test_overrides_dropped_unless_allowed(self):
-        # Records restored from the state directory never pass the request
-        # check that refuses overrides, so the merge itself must drop them.
-        presets_config = {"a": {"x": 1}}
-        self.assertEqual(
-            merge_ytdl_option_layers(["a"], {"x": 2, "y": 3}, presets_config, allow_overrides=False),
-            {"x": 1},
-        )
-
-    def test_allow_overrides_must_be_passed(self):
-        with self.assertRaises(TypeError):
-            merge_ytdl_option_layers(None, {"a": 1}, {})
 
 
 if __name__ == "__main__":

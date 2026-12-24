@@ -133,23 +133,12 @@ class ConfigTests(unittest.TestCase):
             c = Config()
         self.assertEqual(c.YTDL_OPTIONS["quiet"], True)
 
-    def test_ytdl_option_presets_json_loaded(self):
-        presets = {"Audio extras": {"embed_thumbnail": True}}
-        with patch.dict(
-            os.environ,
-            _base_env(YTDL_OPTIONS_PRESETS=json.dumps(presets)),
-            clear=False,
-        ):
-            c = Config()
-        self.assertEqual(c.YTDL_OPTIONS_PRESETS["Audio extras"]["embed_thumbnail"], True)
-
-    def test_blank_ytdl_options_and_presets_mean_none(self):
+    def test_blank_ytdl_options_mean_none(self):
         # A compose file often sets a variable to nothing; that used to be
         # parsed as JSON and stop the server.
-        with patch.dict(os.environ, _base_env(YTDL_OPTIONS="", YTDL_OPTIONS_PRESETS="  "), clear=False):
+        with patch.dict(os.environ, _base_env(YTDL_OPTIONS="  "), clear=False):
             c = Config()
         self.assertEqual(c.YTDL_OPTIONS, {})
-        self.assertEqual(c.YTDL_OPTIONS_PRESETS, {})
 
     def test_invalid_ytdl_options_exits(self):
         with patch.dict(os.environ, _base_env(YTDL_OPTIONS="not-json"), clear=False):
@@ -157,7 +146,7 @@ class ConfigTests(unittest.TestCase):
                 Config()
 
     def test_invalid_boolean_env_exits(self):
-        with patch.dict(os.environ, _base_env(CUSTOM_DIRS="maybe"), clear=False):
+        with patch.dict(os.environ, _base_env(HTTPS="maybe"), clear=False):
             with self.assertRaises(SystemExit):
                 Config()
 
@@ -167,34 +156,6 @@ class ConfigTests(unittest.TestCase):
         safe = c.frontend_safe()
         self.assertNotIn("YTDL_OPTIONS", safe)
         self.assertNotIn("HOST", safe)
-        self.assertEqual(safe["ALLOW_YTDL_OPTIONS_OVERRIDES"], False)
-
-    def test_default_folder_empty_by_default(self):
-        with patch.dict(os.environ, _base_env(), clear=False):
-            c = Config()
-        self.assertEqual(c.DEFAULT_FOLDER, "")
-
-    def test_default_folder_is_trimmed_and_reaches_the_frontend(self):
-        with patch.dict(os.environ, _base_env(DEFAULT_FOLDER=" /youtube/ "), clear=False):
-            c = Config()
-        self.assertEqual(c.DEFAULT_FOLDER, "youtube")
-        self.assertEqual(c.frontend_safe()["DEFAULT_FOLDER"], "youtube")
-
-    def test_default_folder_ignored_without_custom_dirs(self):
-        # The folder field is not shown at all without CUSTOM_DIRS, and sending
-        # a folder anyway is rejected by the download path check.
-        with patch.dict(
-            os.environ,
-            _base_env(DEFAULT_FOLDER="youtube", CUSTOM_DIRS="false"),
-            clear=False,
-        ):
-            c = Config()
-        self.assertEqual(c.DEFAULT_FOLDER, "")
-
-    def test_allow_ytdl_options_overrides_boolean_loaded(self):
-        with patch.dict(os.environ, _base_env(ALLOW_YTDL_OPTIONS_OVERRIDES="true"), clear=False):
-            c = Config()
-        self.assertTrue(c.ALLOW_YTDL_OPTIONS_OVERRIDES)
 
     def test_ytdl_nightly_update_time_empty_default(self):
         with patch.dict(os.environ, _base_env(YTDL_NIGHTLY_UPDATE_TIME=""), clear=False):
@@ -246,48 +207,17 @@ class ConfigTests(unittest.TestCase):
             c = Config()
         self.assertEqual(c.DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT, 0)
 
-    def test_invalid_subscription_default_check_interval_exits(self):
-        for bad in ("0", "-1", "often"):
-            with patch.dict(os.environ, _base_env(SUBSCRIPTION_DEFAULT_CHECK_INTERVAL=bad), clear=False):
-                with self.assertRaises(SystemExit):
-                    Config()
-
-    def test_invalid_subscription_scan_playlist_end_exits(self):
-        for bad in ("0", "-1", "all"):
-            with patch.dict(os.environ, _base_env(SUBSCRIPTION_SCAN_PLAYLIST_END=bad), clear=False):
-                with self.assertRaises(SystemExit):
-                    Config()
-
-    def test_invalid_subscription_max_seen_ids_exits(self):
-        for bad in ("0", "-1", "unlimited"):
-            with patch.dict(os.environ, _base_env(SUBSCRIPTION_MAX_SEEN_IDS=bad), clear=False):
-                with self.assertRaises(SystemExit):
-                    Config()
-
     def test_validated_integers_are_stored_as_ints(self):
         with patch.dict(os.environ, _base_env(MAX_CONCURRENT_DOWNLOADS="5", PORT="9000",
                                               CLEAR_COMPLETED_AFTER="60"), clear=False):
             c = Config()
         for key, expected in (
             ("MAX_CONCURRENT_DOWNLOADS", 5), ("PORT", 9000), ("CLEAR_COMPLETED_AFTER", 60),
-            ("DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT", 0), ("SUBSCRIPTION_DEFAULT_CHECK_INTERVAL", 60),
-            ("SUBSCRIPTION_SCAN_PLAYLIST_END", 50), ("SUBSCRIPTION_MAX_SEEN_IDS", 50000),
+            ("DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT", 0),
         ):
             with self.subTest(key=key):
                 self.assertEqual(getattr(c, key), expected)
                 self.assertIs(type(getattr(c, key)), int)
-
-    def test_invalid_custom_dirs_exclude_regex_exits(self):
-        with patch.dict(os.environ, _base_env(CUSTOM_DIRS_EXCLUDE_REGEX="("), clear=False):
-            with self.assertRaises(SystemExit):
-                Config()
-
-    def test_custom_dirs_exclude_regex_compiled(self):
-        with patch.dict(os.environ, _base_env(CUSTOM_DIRS_EXCLUDE_REGEX="^tmp"), clear=False):
-            c = Config()
-        self.assertIsNotNone(c.CUSTOM_DIRS_EXCLUDE_RE.search("tmp/x"))
-        with patch.dict(os.environ, _base_env(CUSTOM_DIRS_EXCLUDE_REGEX=""), clear=False):
-            self.assertIsNone(Config().CUSTOM_DIRS_EXCLUDE_RE)
 
     def test_invalid_loglevel_exits(self):
         for raw in ("LOUD", "basic_format"):
@@ -300,7 +230,7 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(os.environ, _base_env(LOGLEVEL=" ", DEFAULT_THEME=""), clear=False):
             c = Config()
         self.assertEqual(c.LOGLEVEL, "INFO")
-        self.assertEqual(c.DEFAULT_THEME, "auto")
+        self.assertEqual(c.DEFAULT_THEME, "dark")
 
     def test_loglevel_none_accepted(self):
         with patch.dict(os.environ, _base_env(LOGLEVEL="NONE"), clear=False):
@@ -371,22 +301,6 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(os.environ, _base_env(), clear=False):
             c = Config()
         self.assertIn("DELETE_FILE_ON_TRASHCAN", c.frontend_safe())
-
-    def test_ytdl_option_presets_file_merges(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            json.dump({"With subtitles": {"writesubtitles": True}}, f)
-            path = f.name
-        try:
-            with patch.dict(
-                os.environ,
-                _base_env(YTDL_OPTIONS_PRESETS="{}", YTDL_OPTIONS_PRESETS_FILE=path),
-                clear=False,
-            ):
-                c = Config()
-            self.assertIn("With subtitles", c.YTDL_OPTIONS_PRESETS)
-        finally:
-            os.unlink(path)
-
 
 if __name__ == "__main__":
     unittest.main()

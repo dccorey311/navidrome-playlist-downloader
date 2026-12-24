@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.matcher import (
+from navidrome.matcher import (
     MatchStatus,
     build_queries,
     classify,
@@ -11,8 +11,8 @@ from app.matcher import (
     rank_candidates,
     score_candidate,
 )
-from app.providers.base import SourceTrack
-from app.subsonic import Song
+from navidrome.providers.base import SourceTrack
+from navidrome.subsonic import Song
 
 THRESHOLD = 0.85
 

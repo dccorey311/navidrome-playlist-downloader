@@ -3,7 +3,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from app.urls import (
+from navidrome.urls import (
     MAX_REDIRECTS,
     PlaylistRef,
     Source,

@@ -12,11 +12,11 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Re
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints
 
-from app.config import Settings
-from app.jobs import ImportJob, ImportRunner, JobState
-from app.security import client_ip
-from app.sessions import LoginRateLimiter, Session, SessionStore
-from app.subsonic import (
+from navidrome.config import Settings
+from navidrome.jobs import ImportJob, ImportRunner, JobState
+from navidrome.security import client_ip
+from navidrome.sessions import LoginRateLimiter, Session, SessionStore
+from navidrome.subsonic import (
     ERROR_NOT_AUTHORIZED,
     ERROR_NOT_FOUND,
     ERROR_WRONG_CREDENTIALS,

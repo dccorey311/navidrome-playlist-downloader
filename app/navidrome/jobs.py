@@ -13,16 +13,16 @@ from typing import Any
 
 import httpx
 
-from app.matcher import MatchResult, match_track
-from app.providers.base import Provider, ProviderError, SourcePlaylist, SourceTrack
-from app.subsonic import (
+from navidrome.matcher import MatchResult, match_track
+from navidrome.providers.base import Provider, ProviderError, SourcePlaylist, SourceTrack
+from navidrome.subsonic import (
     Credentials,
     NavidromeUnavailable,
     Song,
     SubsonicClient,
     SubsonicError,
 )
-from app.urls import (
+from navidrome.urls import (
     PlaylistRef,
     Source,
     UrlError,

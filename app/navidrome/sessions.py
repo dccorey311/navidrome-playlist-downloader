@@ -10,10 +10,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from app.subsonic import Credentials
+from navidrome.subsonic import Credentials
 
 if TYPE_CHECKING:
-    from app.jobs import ImportJob
+    from navidrome.jobs import ImportJob
 
 MAX_JOBS_PER_SESSION = 3
 

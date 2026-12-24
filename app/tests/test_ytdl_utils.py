@@ -26,6 +26,7 @@ from yt_dlp.postprocessor.common import PostProcessor
 
 import ytdl
 from state_store import to_json_compatible
+from naming import SongNamePreProcessor
 from ytdl import (
     Download,
     DownloadInfo,
@@ -34,11 +35,8 @@ from ytdl import (
     _convert_srt_to_txt_file,
     _join_prefix,
     _pot_provider_urls,
-    _prefix_outtmpl_basename,
     _AlbumArtistPostProcessor,
-    _resolve_outtmpl_fields,
     _sanitize_entry,
-    _sanitize_path_component,
     _short_title_for_failed_url,
 )
 
@@ -52,7 +50,7 @@ class JoinPrefixTests(unittest.TestCase):
         for prefix in ("Show - ", "Show ", "Show-", "Show_", "Show."):
             self.assertEqual(_join_prefix(prefix, "Title"), prefix + "Title")
 
-    def test_download_info_title_and_output_template(self):
+    def test_download_info_title(self):
         info = DownloadInfo(
             id="v1", title="One", url="https://example.com/v1", quality="best",
             download_type="video", codec="auto", format="any", folder="",
@@ -60,8 +58,6 @@ class JoinPrefixTests(unittest.TestCase):
             playlist_item_limit=0, split_by_chapters=False, chapter_template="",
         )
         self.assertEqual(info.title, "Show - One")
-        self.assertEqual(_prefix_outtmpl_basename("Show/%(title)s.%(ext)s", "Show - "),
-                         "Show/Show - %(title)s.%(ext)s")
 
 
 class AlbumArtistPostProcessorTests(unittest.TestCase):
@@ -184,7 +180,11 @@ class AlbumArtistRegistrationTests(unittest.TestCase):
         metadata_preprocessor, = metadata_pre_call.args
         self.assertIsInstance(metadata_preprocessor, MusicMetadataPreProcessor)
         self.assertEqual(metadata_pre_call.kwargs, {'when': 'pre_process'})
-        self.assertEqual(fake_ydl.add_post_processor.call_count, 2)
+        # The naming step runs last: the two above read which fields the site supplied.
+        naming_call = fake_ydl.add_post_processor.call_args_list[2]
+        self.assertIsInstance(naming_call.args[0], SongNamePreProcessor)
+        self.assertEqual(naming_call.kwargs, {'when': 'pre_process'})
+        self.assertEqual(fake_ydl.add_post_processor.call_count, 3)
 
     def test_video_download_does_not_register_postprocessor(self):
         download = _make_test_download()
@@ -194,113 +194,6 @@ class AlbumArtistRegistrationTests(unittest.TestCase):
             download._make_youtube_dl({'quiet': True})
 
         fake_ydl.add_post_processor.assert_not_called()
-
-
-class SanitizePathComponentTests(unittest.TestCase):
-    def test_replaces_windows_invalid_chars(self):
-        self.assertEqual(_sanitize_path_component('a:b*c?d"e<f>g|h'), "a_b_c_d_e_f_g_h")
-
-    def test_non_string_passthrough(self):
-        self.assertIs(_sanitize_path_component(None), None)
-        self.assertEqual(_sanitize_path_component(42), 42)
-
-    def test_strips_path_separators_and_traversal(self):
-        result = _sanitize_path_component('../../../../etc/x')
-        self.assertNotIn('..', result)
-        self.assertNotIn('/', result)
-        self.assertNotIn('\\', result)
-
-    def test_strips_leading_absolute_path_separator(self):
-        result = _sanitize_path_component('/tmp/x')
-        self.assertFalse(result.startswith('/'))
-        self.assertFalse(result.startswith('\\'))
-        self.assertEqual(result, '_tmp_x')
-
-    def test_collapses_slashes_in_legitimate_titles(self):
-        self.assertEqual(_sanitize_path_component('AC/DC'), 'AC_DC')
-
-    def test_empty_after_strip_becomes_underscore(self):
-        self.assertEqual(_sanitize_path_component('   '), '_')
-
-
-class ResolveOuttmplFieldsTests(unittest.TestCase):
-    """Tests for _resolve_outtmpl_fields (delegates to yt-dlp's template engine)."""
-
-    def test_simple_playlist_substitution(self):
-        info = {"playlist_title": "My PL", "playlist_index": "03"}
-        result = _resolve_outtmpl_fields("%(playlist_title)s/%(title)s.%(ext)s", info, ("playlist",))
-        self.assertEqual(result, "My PL/%(title)s.%(ext)s")
-
-    def test_format_spec_int(self):
-        info = {"playlist_index": "3"}
-        result = _resolve_outtmpl_fields("%(playlist_index)02d-%(title)s", info, ("playlist",))
-        self.assertEqual(result, "03-%(title)s")
-
-    def test_non_targeted_fields_unchanged(self):
-        info = {"playlist_title": "PL"}
-        result = _resolve_outtmpl_fields("%(title)s/%(ext)s", info, ("playlist",))
-        self.assertEqual(result, "%(title)s/%(ext)s")
-
-    def test_default_value(self):
-        info = {"playlist_index": "1"}
-        result = _resolve_outtmpl_fields("%(playlist_title|Unknown)s/%(playlist_index)s", info, ("playlist",))
-        self.assertEqual(result, "Unknown/1")
-
-    def test_channel_prefix(self):
-        info = {"channel": "MyChan", "channel_index": "05"}
-        result = _resolve_outtmpl_fields("%(channel)s/%(channel_index)02d-%(title)s", info, ("channel",))
-        self.assertEqual(result, "MyChan/05-%(title)s")
-
-    def test_math_operation(self):
-        info = {"playlist_index": "3"}
-        result = _resolve_outtmpl_fields("%(playlist_index+100)d", info, ("playlist",))
-        self.assertEqual(result, "103")
-
-    def test_playlist_count_and_autonumber(self):
-        info = {
-            "playlist_title": "My PL",
-            "playlist_index": "03",
-            "playlist_count": 10,
-            "playlist_autonumber": 3,
-            "n_entries": 10,
-            "__last_playlist_index": 10,
-        }
-        result = _resolve_outtmpl_fields(
-            "%(playlist_title)s/%(playlist_autonumber)s of %(playlist_count)s - %(title)s.%(ext)s",
-            info,
-            ("playlist",),
-        )
-        # playlist_autonumber is auto-padded by yt-dlp using __last_playlist_index
-        self.assertEqual(result, "My PL/03 of 10 - %(title)s.%(ext)s")
-
-    def test_conditional_playlist_index(self):
-        info = {
-            "playlist_index": "5",
-            "playlist_count": 10,
-        }
-        result = _resolve_outtmpl_fields(
-            "%(playlist_index&{} - |)s%(title)s.%(ext)s",
-            info,
-            ("playlist",),
-        )
-        self.assertEqual(result, "5 - %(title)s.%(ext)s")
-
-    def test_malicious_playlist_title_cannot_escape_via_template(self):
-        malicious_title = '/tmp/METUBE_ARBITRARY_WRITE_POC'
-        entry = {
-            'playlist_title': malicious_title,
-            'playlist_index': '1',
-            'title': 'video',
-            'ext': 'mp4',
-        }
-        sanitized = {k: _sanitize_path_component(v) for k, v in entry.items()}
-        template = '%(playlist_title)s/%(title)s.%(ext)s'
-        result = _resolve_outtmpl_fields(template, sanitized, ('playlist',))
-        marker = result.find('%(')
-        literal_prefix = result[:marker] if marker != -1 else result
-        self.assertNotIn('..', literal_prefix)
-        self.assertFalse(literal_prefix.startswith('/'))
-        self.assertFalse(literal_prefix.startswith('\\'))
 
 
 class ConfinedYoutubeDLTests(unittest.TestCase):
@@ -558,7 +451,7 @@ def _make_test_download() -> Download:
         split_by_chapters=False,
         chapter_template="",
     )
-    return Download("/tmp", "/tmp", "%(title)s.%(ext)s", "%(title)s.%(ext)s", "best", "any", {}, info)
+    return Download("/tmp", "/tmp", "best", "any", {}, info)
 
 
 class DownloadLoggerTests(unittest.TestCase):
@@ -819,55 +712,6 @@ class RetryTests(unittest.TestCase):
         self.assertIs(params['retry_sleep_functions'], custom)
 
 
-class SponsorBlockPostprocessorTests(unittest.TestCase):
-    def test_no_sponsorblock_postprocessors_when_disabled(self):
-        download = _make_test_download()
-
-        params = _capture_ytdl_params(download)
-
-        keys = [pp['key'] for pp in params.get('postprocessors', [])]
-        self.assertNotIn('SponsorBlock', keys)
-        self.assertNotIn('ModifyChapters', keys)
-
-    def test_sponsorblock_pair_matches_the_cli(self):
-        download = _make_test_download()
-        download.info.sponsorblock = True
-
-        params = _capture_ytdl_params(download)
-
-        self.assertEqual(
-            params['postprocessors'],
-            [
-                {
-                    'key': 'SponsorBlock',
-                    'categories': ['sponsor'],
-                    'when': 'after_filter',
-                },
-                {
-                    'key': 'ModifyChapters',
-                    'remove_sponsor_segments': ['sponsor'],
-                    'force_keyframes': False,
-                },
-            ],
-        )
-
-    def test_segment_removal_runs_before_the_chapter_split(self):
-        # yt-dlp runs same-stage postprocessors in list order, so ModifyChapters
-        # has to rewrite the chapter list before FFmpegSplitChapters cuts the
-        # file up -- the order the CLI builds for
-        # --sponsorblock-remove sponsor --split-chapters.
-        download = _make_test_download()
-        download.info.sponsorblock = True
-        download.info.split_by_chapters = True
-        download.info.chapter_template = '%(section_number)s.%(ext)s'
-
-        params = _capture_ytdl_params(download)
-
-        keys = [pp['key'] for pp in params['postprocessors']]
-        self.assertEqual(keys, ['SponsorBlock', 'ModifyChapters', 'FFmpegSplitChapters'])
-        self.assertEqual(params['outtmpl']['chapter'], '%(section_number)s.%(ext)s')
-
-
 class AudioTagsParamsTests(unittest.TestCase):
     """The per-download Tags choice reaches the yt-dlp params the subprocess builds."""
 
@@ -877,7 +721,7 @@ class AudioTagsParamsTests(unittest.TestCase):
         download.info.download_type = "audio"
         download.info.audio_tags = audio_tags
         return Download(
-            "/tmp", "/tmp", "%(title)s.%(ext)s", "%(title)s.%(ext)s", "best", fmt, {}, download.info
+            "/tmp", "/tmp", "best", fmt, {}, download.info
         )
 
     def test_auto_without_tags_adds_no_tagging(self):
@@ -1639,58 +1483,6 @@ class UpdateStatusFileStatTests(unittest.IsolatedAsyncioTestCase):
             download.notifier.broadcast_statuses,
             ["postprocessing", "downloading", "postprocessing", "finished"],
         )
-
-
-class UserDictOptionMergeTests(unittest.TestCase):
-    """User outtmpl/paths used to replace MeTube's dicts wholesale."""
-
-    def test_outtmpl_keys_merge_into_metube_templates(self):
-        download = _make_test_download()
-        download.ytdl_opts['outtmpl'] = {'thumbnail': 'thumbs/%(title)s.%(ext)s'}
-
-        params = _capture_ytdl_params(download)
-
-        self.assertEqual(params['outtmpl'], {
-            'default': '%(title)s.%(ext)s',
-            'chapter': '%(title)s.%(ext)s',
-            'thumbnail': 'thumbs/%(title)s.%(ext)s',
-        })
-
-    def test_user_default_template_still_wins(self):
-        download = _make_test_download()
-        download.ytdl_opts['outtmpl'] = {'default': '%(id)s.%(ext)s'}
-        self.assertEqual(_capture_ytdl_params(download)['outtmpl']['default'], '%(id)s.%(ext)s')
-
-    def test_string_outtmpl_means_default(self):
-        download = _make_test_download()
-        download.ytdl_opts['outtmpl'] = '%(id)s.%(ext)s'
-        params = _capture_ytdl_params(download)
-        self.assertEqual(params['outtmpl']['default'], '%(id)s.%(ext)s')
-        self.assertIn('chapter', params['outtmpl'])
-
-    def test_paths_merge(self):
-        download = _make_test_download()
-        download.ytdl_opts['paths'] = {'thumbnail': 'thumbs'}
-        params = _capture_ytdl_params(download)
-        self.assertEqual(params['paths'], {'home': '/tmp', 'temp': '/tmp', 'thumbnail': 'thumbs'})
-
-    def test_chapter_split_does_not_mutate_the_user_dict(self):
-        download = _make_test_download()
-        user_outtmpl = {'thumbnail': 't'}
-        download.ytdl_opts['outtmpl'] = user_outtmpl
-        download.info.split_by_chapters = True
-        download.info.chapter_template = '%(section_number)s.%(ext)s'
-        params = _capture_ytdl_params(download)
-        self.assertEqual(params['outtmpl']['chapter'], '%(section_number)s.%(ext)s')
-        self.assertEqual(user_outtmpl, {'thumbnail': 't'})
-
-    def test_status_hooks_cannot_be_replaced(self):
-        download = _make_test_download()
-        download.ytdl_opts['progress_hooks'] = []
-        download.ytdl_opts['postprocessor_hooks'] = []
-        params = _capture_ytdl_params(download)
-        self.assertEqual(len(params['progress_hooks']), 1)
-        self.assertEqual(len(params['postprocessor_hooks']), 1)
 
 
 def _make_duration_info(entry=None, **kwargs) -> DownloadInfo:

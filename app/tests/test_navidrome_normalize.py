@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.normalize import (
+from navidrome.normalize import (
     clean_channel_name,
     clean_youtube_title,
     normalize_artist,

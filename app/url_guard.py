@@ -23,7 +23,7 @@ all of these:
 * The process-wide guard is installed only in the download subprocess: in the
   main process it would reject the server's own bind on ``HOST=0.0.0.0``. The
   main process fetches too — metadata extraction for adds, browsing and
-  subscription scans, which follows redirects, and the playlist/channel metadata
+  playlist browsing, which follows redirects, and the playlist/channel metadata
   files (``__write_feed_metadata``), whose thumbnail URL comes from the feed — so
   each of those runs under ``socket_guard_scope``, the same guard applied to the
   calling thread only.

@@ -20,7 +20,7 @@ import main
 def mock_dqueue(monkeypatch):
     d = MagicMock()
     d.initialize = AsyncMock(return_value=None)
-    d.add = AsyncMock(return_value={"status": "ok"})
+    d.add_music = AsyncMock(return_value={"status": "ok"})
     d.retry = AsyncMock(return_value={"status": "ok"})
     d.cancel = AsyncMock(return_value={"status": "ok"})
     d.clear = AsyncMock(return_value={"status": "ok"})
@@ -40,24 +40,6 @@ def mock_dqueue(monkeypatch):
     return d
 
 
-def _valid_video_add_body(**kwargs):
-    base = {
-        "url": "https://example.com/watch?v=1",
-        "download_type": "video",
-        "codec": "auto",
-        "format": "any",
-        "quality": "best",
-        "ytdl_options_presets": [],
-        "ytdl_options_overrides": "",
-    }
-    base.update(kwargs)
-    return base
-
-
-def _selection(options):
-    return (options.download_type, options.codec, options.format, options.quality)
-
-
 def _json_request(body: dict | None):
     req = MagicMock(spec=web.Request)
     req.json = AsyncMock(return_value=body)
@@ -66,13 +48,34 @@ def _json_request(body: dict | None):
 
 @pytest.mark.asyncio
 async def test_add_ok(mock_dqueue):
-    req = _json_request(_valid_video_add_body())
-    resp = await main.add(req)
+    resp = await main.add(_json_request({"url": " https://example.com/watch?v=1 "}))
     assert resp.status == 200
-    text = resp.text
-    data = json.loads(text)
-    assert data["status"] == "ok"
-    mock_dqueue.add.assert_awaited_once()
+    assert json.loads(resp.text)["status"] == "ok"
+    mock_dqueue.add_music.assert_awaited_once_with("https://example.com/watch?v=1")
+
+
+@pytest.mark.asyncio
+async def test_add_ignores_every_old_option(mock_dqueue):
+    """Including ones that used to be refused, such as a clip that ends before it starts."""
+    resp = await main.add(_json_request({
+        "url": "https://example.com/watch?v=1", "download_type": "video", "codec": 7, "format": "nope",
+        "quality": None, "folder": "x", "clip_start": 90, "clip_end": 66, "sponsorblock": "maybe",
+        "ytdl_options_presets": ["missing"], "ytdl_options_overrides": "not json", "auto_start": False,
+    }))
+    assert resp.status == 200
+    mock_dqueue.add_music.assert_awaited_once_with("https://example.com/watch?v=1")
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("https://www.youtube.com/watch?v=abc&t=90", "https://www.youtube.com/watch?v=abc"),
+    ("https://youtu.be/abc?t=1m30s", "https://youtu.be/abc"),
+    ("https://music.youtube.com/watch?v=abc&t=90&list=RD", "https://music.youtube.com/watch?v=abc&list=RD"),
+    ("https://www.youtube.com/watch?v=abc", "https://www.youtube.com/watch?v=abc"),
+    ("https://example.com/watch?v=abc&t=90", "https://example.com/watch?v=abc&t=90"),
+    ("https://notyoutube.com/?t=90", "https://notyoutube.com/?t=90"),
+])
+def test_timestamps_are_stripped_from_youtube_links_only(url, expected):
+    assert main._strip_timestamp(url) == expected
 
 
 @pytest.mark.asyncio
@@ -92,72 +95,6 @@ async def test_retry_rejects_missing_or_non_string_id(mock_dqueue, body):
 
 
 @pytest.mark.asyncio
-async def test_add_passes_preset_and_overrides(mock_dqueue, monkeypatch):
-    monkeypatch.setattr(main.config, "YTDL_OPTIONS_PRESETS", {"Preset A": {"writesubtitles": True}})
-    monkeypatch.setattr(main.config, "ALLOW_YTDL_OPTIONS_OVERRIDES", True)
-    req = _json_request(
-        _valid_video_add_body(
-            ytdl_options_presets=["Preset A"],
-            ytdl_options_overrides='{"writesubtitles": true}',
-        )
-    )
-    resp = await main.add(req)
-    assert resp.status == 200
-    call = mock_dqueue.add.await_args
-    assert call is not None
-    assert call.args[1].ytdl_options_presets == ("Preset A",)
-    assert call.args[1].ytdl_options_overrides == {"writesubtitles": True}
-
-
-@pytest.mark.asyncio
-async def test_add_passes_video_password(mock_dqueue):
-    req = _json_request(_valid_video_add_body(video_password="s3cret pw"))
-    resp = await main.add(req)
-    assert resp.status == 200
-    call = mock_dqueue.add.await_args
-    assert call is not None
-    assert call.args[1].video_password == "s3cret pw"
-
-
-@pytest.mark.asyncio
-async def test_add_without_video_password_passes_none(mock_dqueue):
-    req = _json_request(_valid_video_add_body())
-    resp = await main.add(req)
-    assert resp.status == 200
-    call = mock_dqueue.add.await_args
-    assert call is not None
-    assert call.args[1].video_password is None
-
-
-@pytest.mark.asyncio
-async def test_subscribe_does_not_forward_video_password(mock_dqueue, monkeypatch):
-    monkeypatch.setattr(main.submgr, "add_subscription", AsyncMock(return_value={"status": "ok"}))
-    req = _json_request(
-        {
-            **_valid_video_add_body(video_password="s3cret pw"),
-            "check_interval_minutes": 60,
-        }
-    )
-    resp = await main.subscribe(req)
-    assert resp.status == 200
-    kwargs = main.submgr.add_subscription.await_args.kwargs
-    assert "video_password" not in kwargs
-
-
-@pytest.mark.asyncio
-async def test_add_legacy_string_preset_normalized(mock_dqueue, monkeypatch):
-    monkeypatch.setattr(main.config, "YTDL_OPTIONS_PRESETS", {"Legacy": {}})
-    body = _valid_video_add_body()
-    del body["ytdl_options_presets"]
-    body["ytdl_options_preset"] = "Legacy"
-    req = _json_request(body)
-    resp = await main.add(req)
-    assert resp.status == 200
-    call = mock_dqueue.add.await_args
-    assert call.args[1].ytdl_options_presets == ("Legacy",)
-
-
-@pytest.mark.asyncio
 async def test_add_missing_url_returns_400(mock_dqueue):
     req = _json_request({"download_type": "video", "quality": "best", "format": "any"})
     with pytest.raises(web.HTTPBadRequest):
@@ -166,71 +103,9 @@ async def test_add_missing_url_returns_400(mock_dqueue):
 
 
 @pytest.mark.asyncio
-async def test_add_invalid_download_type(mock_dqueue):
-    req = _json_request(_valid_video_add_body(download_type="invalid"))
-    with pytest.raises(web.HTTPBadRequest):
-        await main.add(req)
-
-
-@pytest.mark.asyncio
-async def test_add_invalid_video_quality(mock_dqueue):
-    req = _json_request(_valid_video_add_body(quality="9999"))
-    with pytest.raises(web.HTTPBadRequest):
-        await main.add(req)
-
-
-@pytest.mark.asyncio
-async def test_add_invalid_subtitle_language(mock_dqueue):
-    req = _json_request(
-        {
-            "url": "https://example.com/v",
-            "download_type": "captions",
-            "codec": "auto",
-            "format": "srt",
-            "quality": "best",
-            "subtitle_language": "bad language!",
-        }
-    )
-    with pytest.raises(web.HTTPBadRequest):
-        await main.add(req)
-
-
-@pytest.mark.asyncio
 async def test_add_invalid_json_body(mock_dqueue):
     req = MagicMock(spec=web.Request)
     req.json = AsyncMock(side_effect=json.JSONDecodeError("msg", "", 0))
-    with pytest.raises(web.HTTPBadRequest):
-        await main.add(req)
-
-
-@pytest.mark.asyncio
-async def test_add_invalid_ytdl_options_override_json(mock_dqueue):
-    req = _json_request(_valid_video_add_body(ytdl_options_overrides="{bad json}"))
-    with pytest.raises(web.HTTPBadRequest):
-        await main.add(req)
-
-
-@pytest.mark.asyncio
-async def test_add_rejects_ytdl_options_overrides_when_disabled(mock_dqueue):
-    req = _json_request(_valid_video_add_body(ytdl_options_overrides='{"exec": "rm -rf /"}'))
-    with pytest.raises(web.HTTPBadRequest):
-        await main.add(req)
-
-
-@pytest.mark.asyncio
-async def test_add_allows_any_ytdl_options_override_key_when_enabled(mock_dqueue, monkeypatch):
-    monkeypatch.setattr(main.config, "ALLOW_YTDL_OPTIONS_OVERRIDES", True)
-    req = _json_request(_valid_video_add_body(ytdl_options_overrides='{"exec": "echo hi"}'))
-    resp = await main.add(req)
-    assert resp.status == 200
-    call = mock_dqueue.add.await_args
-    assert call is not None
-    assert call.args[1].ytdl_options_overrides == {"exec": "echo hi"}
-
-
-@pytest.mark.asyncio
-async def test_add_unknown_ytdl_preset(mock_dqueue):
-    req = _json_request(_valid_video_add_body(ytdl_options_presets=["Missing"]))
     with pytest.raises(web.HTTPBadRequest):
         await main.add(req)
 
@@ -354,15 +229,6 @@ async def test_version_json(mock_dqueue):
 
 
 @pytest.mark.asyncio
-async def test_presets_endpoint_returns_names(mock_dqueue, monkeypatch):
-    monkeypatch.setattr(main.config, "YTDL_OPTIONS_PRESETS", {"Preset B": {}, "Preset A": {}})
-    req = MagicMock(spec=web.Request)
-    resp = await main.presets(req)
-    assert resp.status == 200
-    assert json.loads(resp.text) == {"presets": ["Preset A", "Preset B"]}
-
-
-@pytest.mark.asyncio
 async def test_cookie_status(mock_dqueue):
     req = MagicMock(spec=web.Request)
     resp = await main.cookie_status(req)
@@ -389,218 +255,6 @@ async def test_upload_cookies_missing_field(mock_dqueue):
     req.multipart = AsyncMock(return_value=reader)
     resp = await main.upload_cookies(req)
     assert resp.status == 400
-
-
-@pytest.mark.asyncio
-async def test_add_legacy_format_migrated(mock_dqueue):
-    req = _json_request({"url": "https://example.com/v", "format": "m4a", "quality": "best"})
-    resp = await main.add(req)
-    assert resp.status == 200
-    call = mock_dqueue.add.await_args
-    assert call is not None
-    assert call.args[1].download_type == "audio"
-
-
-@pytest.mark.asyncio
-async def test_add_passes_clip_bounds_to_queue(mock_dqueue):
-    req = _json_request(
-        _valid_video_add_body(clip_start="2:26", clip_end="3:24"),
-    )
-    resp = await main.add(req)
-    assert resp.status == 200
-    call = mock_dqueue.add.await_args
-    assert call is not None
-    assert call.args[1].clip_start == pytest.approx(146.0)
-    assert call.args[1].clip_end == pytest.approx(204.0)
-
-
-@pytest.mark.asyncio
-async def test_subscribe_passes_clip_bounds(mock_dqueue, monkeypatch):
-    """Issue #1049: a subscription's options apply to every future download, and
-    clip bounds were the one option carved out of that."""
-    monkeypatch.setattr(main.submgr, "add_subscription", AsyncMock(return_value={"status": "ok"}))
-    req = _json_request(
-        {
-            **_valid_video_add_body(clip_start="2:26", clip_end="3:24"),
-            "check_interval_minutes": 60,
-        }
-    )
-    resp = await main.subscribe(req)
-    assert resp.status == 200
-    kwargs = main.submgr.add_subscription.await_args.kwargs
-    assert kwargs["clip_start"] == pytest.approx(146.0)
-    assert kwargs["clip_end"] == pytest.approx(204.0)
-
-
-@pytest.mark.asyncio
-async def test_subscribe_passes_sponsorblock(mock_dqueue, monkeypatch):
-    monkeypatch.setattr(main.submgr, "add_subscription", AsyncMock(return_value={"status": "ok"}))
-    req = _json_request(
-        {**_valid_video_add_body(), "check_interval_minutes": 60, "sponsorblock": True}
-    )
-    resp = await main.subscribe(req)
-    assert resp.status == 200
-    assert main.submgr.add_subscription.await_args.kwargs["sponsorblock"] is True
-
-
-@pytest.mark.asyncio
-async def test_subscribe_defaults_sponsorblock_off(mock_dqueue, monkeypatch):
-    monkeypatch.setattr(main.submgr, "add_subscription", AsyncMock(return_value={"status": "ok"}))
-    req = _json_request({**_valid_video_add_body(), "check_interval_minutes": 60})
-    await main.subscribe(req)
-    assert main.submgr.add_subscription.await_args.kwargs["sponsorblock"] is False
-
-
-@pytest.mark.asyncio
-async def test_add_audio_auto_passes_audio_tags(mock_dqueue):
-    req = _json_request(
-        _valid_video_add_body(download_type="audio", format="auto", audio_tags="none")
-    )
-    resp = await main.add(req)
-    assert resp.status == 200
-    call = mock_dqueue.add.await_args
-    assert call.args[1].format == "auto"
-    assert call.args[1].audio_tags == "none"
-
-
-@pytest.mark.asyncio
-async def test_add_defaults_audio_tags_to_with_cover(mock_dqueue):
-    # API clients that predate the field keep today's cover-and-tags behaviour.
-    req = _json_request(_valid_video_add_body(download_type="audio", format="mp3"))
-    await main.add(req)
-    assert mock_dqueue.add.await_args.args[1].audio_tags == "with_cover"
-
-
-@pytest.mark.asyncio
-async def test_add_invalid_audio_tags(mock_dqueue):
-    req = _json_request(_valid_video_add_body(download_type="audio", format="mp3", audio_tags="all"))
-    with pytest.raises(web.HTTPBadRequest):
-        await main.add(req)
-    mock_dqueue.add.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_add_audio_auto_allows_only_best_quality(mock_dqueue):
-    req = _json_request(_valid_video_add_body(download_type="audio", format="auto", quality="192"))
-    with pytest.raises(web.HTTPBadRequest):
-        await main.add(req)
-
-
-@pytest.mark.asyncio
-async def test_add_legacy_auto_format_is_not_read_as_audio(mock_dqueue):
-    # 'auto' became an audio format after the legacy API was retired; a legacy
-    # body carrying it must not turn into an audio download.
-    req = _json_request({"url": "https://example.com/v", "format": "auto", "quality": "best"})
-    with pytest.raises(web.HTTPBadRequest):
-        await main.add(req)
-
-
-@pytest.mark.asyncio
-async def test_subscribe_passes_audio_tags(mock_dqueue, monkeypatch):
-    monkeypatch.setattr(main.submgr, "add_subscription", AsyncMock(return_value={"status": "ok"}))
-    req = _json_request(
-        {
-            **_valid_video_add_body(download_type="audio", format="auto", audio_tags="none"),
-            "check_interval_minutes": 60,
-        }
-    )
-    resp = await main.subscribe(req)
-    assert resp.status == 200
-    assert main.submgr.add_subscription.await_args.kwargs["audio_tags"] == "none"
-
-
-@pytest.mark.asyncio
-async def test_subscribe_without_clip_fields_stores_none(mock_dqueue, monkeypatch):
-    monkeypatch.setattr(main.submgr, "add_subscription", AsyncMock(return_value={"status": "ok"}))
-    req = _json_request({**_valid_video_add_body(), "check_interval_minutes": 60})
-    await main.subscribe(req)
-    kwargs = main.submgr.add_subscription.await_args.kwargs
-    assert kwargs["clip_start"] is None
-    assert kwargs["clip_end"] is None
-
-
-@pytest.mark.asyncio
-async def test_subscribe_ignores_t_param_in_url(mock_dqueue, monkeypatch):
-    """A t= timestamp means "start here" for a one-off download of that video.
-    On a channel or playlist URL it says nothing about the videos it yields, so
-    it must not silently clip every future download."""
-    monkeypatch.setattr(main.submgr, "add_subscription", AsyncMock(return_value={"status": "ok"}))
-    body = _valid_video_add_body()
-    # t= is only honoured on YouTube hosts, so this must be one to exercise it.
-    body["url"] = "https://www.youtube.com/@somechannel?t=90"
-    req = _json_request({**body, "check_interval_minutes": 60})
-    await main.subscribe(req)
-    kwargs = main.submgr.add_subscription.await_args.kwargs
-    assert kwargs["clip_start"] is None
-    assert kwargs["clip_end"] is None
-    # The timestamp is still stripped from the URL that gets stored.
-    assert "t=90" not in main.submgr.add_subscription.await_args.args[0]
-
-
-@pytest.mark.asyncio
-async def test_subscribe_explicit_clip_wins_over_t_param(mock_dqueue, monkeypatch):
-    monkeypatch.setattr(main.submgr, "add_subscription", AsyncMock(return_value={"status": "ok"}))
-    body = _valid_video_add_body(clip_start="30")
-    body["url"] = "https://www.youtube.com/@somechannel?t=90"
-    req = _json_request({**body, "check_interval_minutes": 60})
-    await main.subscribe(req)
-    kwargs = main.submgr.add_subscription.await_args.kwargs
-    assert kwargs["clip_start"] == pytest.approx(30.0)
-
-
-@pytest.mark.asyncio
-async def test_subscribe_still_rejects_clips_for_non_media(mock_dqueue, monkeypatch):
-    monkeypatch.setattr(main.submgr, "add_subscription", AsyncMock(return_value={"status": "ok"}))
-    body = _valid_video_add_body(clip_start="10")
-    body["download_type"] = "thumbnail"
-    req = _json_request({**body, "check_interval_minutes": 60})
-    with pytest.raises(web.HTTPBadRequest):
-        await main.subscribe(req)
-
-
-@pytest.mark.asyncio
-async def test_subscriptions_update_invalid_enabled_returns_error_not_500(mock_dqueue):
-    req = _json_request({"id": "nonexistent", "enabled": "maybe"})
-    resp = await main.subscriptions_update(req)
-    assert resp.status == 200
-    body = json.loads(resp.text)
-    assert body["status"] == "error"
-
-
-@pytest.mark.asyncio
-async def test_subscriptions_update_invalid_interval_returns_error_not_500(mock_dqueue):
-    req = _json_request({"id": "nonexistent", "check_interval_minutes": "abc"})
-    resp = await main.subscriptions_update(req)
-    assert resp.status == 200
-    body = json.loads(resp.text)
-    assert body["status"] == "error"
-
-
-@pytest.mark.asyncio
-async def test_subscriptions_update_accepts_folder(monkeypatch, mock_dqueue):
-    """Issue #1052: folder was absent from the route's accepted fields, so a
-    folder-only update was rejected outright as having nothing to update."""
-    submgr = MagicMock()
-    submgr.update_subscription = AsyncMock(return_value={"status": "ok"})
-    monkeypatch.setattr(main, "submgr", submgr)
-
-    req = _json_request({"id": "abc", "folder": "channels/jane"})
-    resp = await main.subscriptions_update(req)
-
-    assert resp.status == 200
-    submgr.update_subscription.assert_awaited_once_with("abc", {"folder": "channels/jane"})
-
-
-@pytest.mark.asyncio
-async def test_subscriptions_update_still_drops_unknown_fields(monkeypatch, mock_dqueue):
-    submgr = MagicMock()
-    submgr.update_subscription = AsyncMock(return_value={"status": "ok"})
-    monkeypatch.setattr(main, "submgr", submgr)
-
-    req = _json_request({"id": "abc", "seen_ids": ["x"], "url": "https://evil.example"})
-    with pytest.raises(web.HTTPBadRequest):
-        await main.subscriptions_update(req)
-    submgr.update_subscription.assert_not_awaited()
 
 
 def test_is_within_state_dir_blocks_state_subtree():
@@ -910,8 +564,6 @@ def mock_browse(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_browse_returns_helper_result_and_passes_args(mock_browse, monkeypatch):
-    monkeypatch.setattr(main.config, "YTDL_OPTIONS_PRESETS", {"Preset A": {}})
-    monkeypatch.setattr(main.config, "ALLOW_YTDL_OPTIONS_OVERRIDES", True)
     expected = {
         "status": "ok",
         "title": "L",
@@ -922,25 +574,23 @@ async def test_browse_returns_helper_result_and_passes_args(mock_browse, monkeyp
         {
             "url": "  https://example.com/pl  ",
             "playlist_item_limit": "7",
-            "ytdl_options_presets": ["Preset A"],
-            "ytdl_options_overrides": '{"a": 1}',
         }
     )
     resp = await main.browse(req)
     assert resp.status == 200
     assert json.loads(resp.text) == expected
     mock_browse.assert_awaited_once_with(
-        main.config, "https://example.com/pl", 7, ["Preset A"], {"a": 1}
+        main.config, "https://example.com/pl", 0
     )
 
 
 @pytest.mark.asyncio
 async def test_browse_defaults_limit_from_config(mock_browse, monkeypatch):
-    monkeypatch.setattr(main.config, "DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT", "25")
+    monkeypatch.setattr(main.config, "DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT", 25)
     resp = await main.browse(_json_request({"url": "https://example.com/pl"}))
     assert resp.status == 200
     call = mock_browse.await_args
-    assert call.args[1:] == ("https://example.com/pl", 25, [], {})
+    assert call.args[1:] == ("https://example.com/pl", 25)
 
 
 @pytest.mark.asyncio
@@ -948,34 +598,6 @@ async def test_browse_defaults_limit_from_config(mock_browse, monkeypatch):
 async def test_browse_requires_url(mock_browse, body):
     with pytest.raises(web.HTTPBadRequest):
         await main.browse(_json_request(body))
-    mock_browse.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_browse_rejects_unknown_preset(mock_browse):
-    req = _json_request({"url": "https://example.com/pl", "ytdl_options_presets": ["Missing"]})
-    with pytest.raises(web.HTTPBadRequest):
-        await main.browse(req)
-    mock_browse.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_browse_rejects_overrides_when_disabled(mock_browse, monkeypatch):
-    monkeypatch.setattr(main.config, "ALLOW_YTDL_OPTIONS_OVERRIDES", False)
-    req = _json_request(
-        {"url": "https://example.com/pl", "ytdl_options_overrides": '{"exec": "echo hi"}'}
-    )
-    with pytest.raises(web.HTTPBadRequest):
-        await main.browse(req)
-    mock_browse.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("bad", ["abc", [], {}])
-async def test_browse_rejects_bad_playlist_item_limit(mock_browse, bad):
-    req = _json_request({"url": "https://example.com/pl", "playlist_item_limit": bad})
-    with pytest.raises(web.HTTPBadRequest):
-        await main.browse(req)
     mock_browse.assert_not_awaited()
 
 
@@ -1074,44 +696,6 @@ async def test_socketio_refusal_is_logged_once_with_the_hint(monkeypatch, caplog
 
 
 @pytest.mark.asyncio
-async def test_formats_endpoint_returns_the_catalog(mock_dqueue):
-    import format_catalog
-
-    resp = await main.formats(MagicMock(spec=web.Request))
-    assert resp.status == 200
-    assert resp.content_type == 'application/json'
-    assert json.loads(resp.text) == format_catalog.CATALOG
-
-
-def test_formats_endpoint_is_routed_as_a_get():
-    # A GET, so the cross-origin guard lets browser extensions read it
-    # (test_cross_site_get_is_not_blocked) and no CORS preflight is needed.
-    routes = {(r.method, r.resource.canonical) for r in main.app.router.routes()}
-    assert ("GET", main.config.URL_PREFIX + "formats") in routes
-
-
-@pytest.mark.asyncio
-async def test_connect_sends_the_catalog_with_the_configuration(mock_dqueue, monkeypatch):
-    import format_catalog
-
-    emitted = []
-
-    async def fake_emit(event, data=None, to=None):
-        emitted.append((event, data))
-
-    monkeypatch.setattr(main.sio, 'emit', fake_emit)
-    monkeypatch.setattr(main, 'submgr', MagicMock(list_all=MagicMock(return_value=[])))
-    monkeypatch.setattr(main.config, 'CUSTOM_DIRS', False)
-    monkeypatch.setattr(main.config, 'YTDL_OPTIONS_FILE', '')
-    await main.connect('sid-1', {})
-
-    events = [e for e, _ in emitted]
-    assert 'formats' in events and 'configuration' in events
-    assert events.index('formats') < events.index('configuration')
-    assert json.loads(dict(emitted)['formats']) == format_catalog.CATALOG
-
-
-@pytest.mark.asyncio
 async def test_connect_builds_payload_on_the_event_loop(mock_dqueue, monkeypatch):
     """The connect handler must run ``dqueue.get()`` and the serializer inline
     on the event loop, not in a worker thread. A thread would iterate the queue
@@ -1126,8 +710,6 @@ async def test_connect_builds_payload_on_the_event_loop(mock_dqueue, monkeypatch
         emitted.append((event, data))
 
     monkeypatch.setattr(main.sio, 'emit', fake_emit)
-    monkeypatch.setattr(main, 'submgr', MagicMock(list_all=MagicMock(return_value=[])))
-    monkeypatch.setattr(main.config, 'CUSTOM_DIRS', False)
     monkeypatch.setattr(main.config, 'YTDL_OPTIONS_FILE', '')
 
     loop = asyncio.get_running_loop()
@@ -1143,7 +725,7 @@ async def test_connect_builds_payload_on_the_event_loop(mock_dqueue, monkeypatch
     await main.connect('sid-1', {})
 
     # Nothing was dispatched to a worker thread: the payload gather+serialize
-    # ran on the loop (and with CUSTOM_DIRS / YTDL_OPTIONS_FILE off, the
+    # ran on the loop (and with YTDL_OPTIONS_FILE off, the
     # background finish task has no work either).
     assert offloaded == []
     # ...and the connect still delivered its catalog to the client.
@@ -1164,8 +746,6 @@ async def test_connect_emits_all_first_and_preserves_the_two_tuple_payload(mock_
     # One in-flight and one finished entry so the 2-tuple is observable.
     mock_dqueue.get = MagicMock(return_value=([{"id": "q"}], [{"id": "d"}]))
     monkeypatch.setattr(main.sio, 'emit', fake_emit)
-    monkeypatch.setattr(main, 'submgr', MagicMock(list_all=MagicMock(return_value=[])))
-    monkeypatch.setattr(main.config, 'CUSTOM_DIRS', False)
     monkeypatch.setattr(main.config, 'YTDL_OPTIONS_FILE', '')
 
     await main.connect('sid-1', {})
@@ -1180,123 +760,33 @@ async def test_connect_emits_all_first_and_preserves_the_two_tuple_payload(mock_
 @pytest.mark.asyncio
 async def test_connect_dispatches_slow_finish_events_off_the_ack_path(mock_dqueue, monkeypatch):
     """The socket.io connect ACK is sent only when the ``connect`` handler
-    returns, so the slow ``custom_dirs`` / ``ytdl_options_changed`` emits must
-    not be awaited inline -- on a large library ``get_custom_dirs()`` globs the
-    whole download tree for over 100s, which would delay the handshake past the
-    engine.io ping window. They are dispatched as a background task instead; the
-    handler returns right after the four fast events and the dir list arrives a
-    moment later."""
+    returns, so the ``ytdl_options_changed`` emit, which touches the file
+    system, must not be awaited inline. It follows from a background task."""
     emitted = []
 
     async def fake_emit(event, data=None, to=None):
-        emitted.append((event, data))
+        emitted.append(event)
 
-    slow = {}
+    called = []
 
-    # A directory walk (invoked via run_in_executor, so sync), so we can assert
-    # it ran off the handler and that its event is emitted once the background
-    # task finishes.
-    def slow_get_custom_dirs():
-        slow['called'] = True
-        return {"download_dir": ["", "a"], "audio_download_dir": ["", "a"]}
-
-    created = []
-
-    def spy_create_task(coro, *, name=None):
-        created.append(name)
-        return asyncio.ensure_future(coro)
+    def slow_options_time():
+        called.append(True)
+        return {"success": True, "msg": "", "update_time": 1}
 
     monkeypatch.setattr(main.sio, 'emit', fake_emit)
-    monkeypatch.setattr(main.bg_tasks, 'create_task', spy_create_task)
-    monkeypatch.setattr(main, 'submgr', MagicMock(list_all=MagicMock(return_value=[])))
-    monkeypatch.setattr(main.config, 'CUSTOM_DIRS', True)
-    monkeypatch.setattr(main.config, 'YTDL_OPTIONS_FILE', '')
-    monkeypatch.setattr(main, 'get_custom_dirs', slow_get_custom_dirs)
+    monkeypatch.setattr(main.config, 'YTDL_OPTIONS_FILE', 'options.json')
+    monkeypatch.setattr(main, 'get_options_update_time', slow_options_time)
 
     await main.connect('sid-1', {})
 
-    # The handler returned without waiting on the slow walk (ACK went out first).
-    assert 'called' not in slow
-    # ...and it was dispatched as a background task.
-    assert any(n and n.startswith('connect_finish_') for n in created)
-    # Fast events are already out; the slow one is not (yet).
-    fast = [e for e, _ in emitted]
-    assert 'configuration' in fast and 'custom_dirs' not in fast
+    assert not called
+    assert emitted == ['all', 'configuration']
 
-    # Let the background task run (executor round-trip needs a real time slice):
-    # the dir list arrives after the handshake.
-    await asyncio.sleep(0.05)
-    slow_events = [e for e, _ in emitted]
-    assert slow.get('called') is True
-    assert 'custom_dirs' in slow_events
-    # ...and only after the four fast events.
-    assert slow_events.index('custom_dirs') > slow_events.index('configuration')
-
-
-@pytest.mark.asyncio
-async def test_add_passes_an_ios_height_through(mock_dqueue):
-    resp = await main.add(_json_request(_valid_video_add_body(format="ios", quality="720")))
-    assert resp.status == 200
-    assert _selection(mock_dqueue.add.await_args.args[1]) == ("video", "auto", "ios", "720")
-
-
-@pytest.mark.asyncio
-async def test_add_ignores_a_codec_on_a_type_that_has_none(mock_dqueue):
-    resp = await main.add(_json_request(
-        _valid_video_add_body(download_type="audio", codec="bogus", format="mp3", quality="320")
-    ))
-    assert resp.status == 200
-    assert _selection(mock_dqueue.add.await_args.args[1]) == ("audio", "auto", "mp3", "320")
-
-
-@pytest.mark.asyncio
-async def test_add_rejects_a_value_the_catalog_does_not_offer(mock_dqueue):
-    with pytest.raises(web.HTTPBadRequest, match="quality must be one of"):
-        await main.add(_json_request(_valid_video_add_body(download_type="audio", format="flac", quality="320")))
-    mock_dqueue.add.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_add_with_only_a_url_downloads_the_best_video(mock_dqueue):
-    # Documented for integration authors on the wiki's "Sending links" page.
-    resp = await main.add(_json_request({"url": "https://example.com/v"}))
-    assert resp.status == 200
-    assert _selection(mock_dqueue.add.await_args.args[1]) == ("video", "auto", "any", "best")
-
-
-@pytest.mark.asyncio
-async def test_subscribe_reads_string_booleans(mock_dqueue, monkeypatch):
-    # add_subscription stores bool(value), so a string 'false' used to enable
-    # chapter splitting and auto start on every future download.
-    monkeypatch.setattr(main.submgr, "add_subscription", AsyncMock(return_value={"status": "ok"}))
-    req = _json_request({
-        **_valid_video_add_body(), "check_interval_minutes": 60,
-        "split_by_chapters": "false", "auto_start": "false", "sponsorblock": "true",
-    })
-    await main.subscribe(req)
-    kwargs = main.submgr.add_subscription.await_args.kwargs
-    assert kwargs["split_by_chapters"] is False
-    assert kwargs["auto_start"] is False
-    assert kwargs["sponsorblock"] is True
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("field,value", [
-    ("custom_name_prefix", 7),
-    ("folder", ["a"]),
-    ("auto_start", "maybe"),
-    ("playlist_item_limit", -1),
-])
-async def test_add_refuses_malformed_fields_with_400(mock_dqueue, field, value):
-    with pytest.raises(web.HTTPBadRequest):
-        await main.add(_json_request(_valid_video_add_body(**{field: value})))
-    mock_dqueue.add.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_browse_refuses_negative_item_limit(mock_dqueue):
-    with pytest.raises(web.HTTPBadRequest):
-        await main.browse(_json_request({"url": "https://example.com/list", "playlist_item_limit": -3}))
+    for _ in range(100):
+        if 'ytdl_options_changed' in emitted:
+            break
+        await asyncio.sleep(0.01)
+    assert emitted == ['all', 'configuration', 'ytdl_options_changed']
 
 
 @pytest.mark.parametrize("content_type, sandboxed", [

@@ -1,7 +1,7 @@
 [project]
-name = "metube"
+name = "playlist-downloader"
 version = "0.1.0"
-description = "Web GUI for youtube-dl (using yt-dlp) with playlist support"
+description = "Music downloads and Navidrome playlist imports in one app (based on MeTube)"
 requires-python = ">=3.13"
 dependencies = [
     "aiohttp",
@@ -9,11 +9,16 @@ dependencies = [
     # mutagen and curl-cffi come with the default and curl-cffi extras.
     "yt-dlp[default,curl-cffi,deno]",
     "watchfiles",
+    # The playlist importer (app/navidrome).
+    "httpx",
+    "pydantic",
+    "rapidfuzz",
 ]
 
 [dependency-groups]
 dev = [
     "pylint",
+    "ruff",
     "pytest>=8.0",
     "pytest-aiohttp>=1.0",
     "pytest-asyncio>=0.24",

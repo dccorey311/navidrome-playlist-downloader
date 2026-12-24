@@ -6,9 +6,9 @@ import logging
 
 import httpx
 
-from app.providers.base import ProviderError, SourcePlaylist
-from app.providers.spotify_parse import parse_embed_page, parse_song_count
-from app.urls import SPOTIFY_HOSTS, PlaylistRef, UrlError, fetch_limited
+from navidrome.providers.base import ProviderError, SourcePlaylist
+from navidrome.providers.spotify_parse import parse_embed_page, parse_song_count
+from navidrome.urls import SPOTIFY_HOSTS, PlaylistRef, UrlError, fetch_limited
 
 log = logging.getLogger(__name__)
 

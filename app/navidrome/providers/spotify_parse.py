@@ -18,7 +18,7 @@ import json
 import re
 from typing import Any
 
-from app.providers.base import ProviderError, SourcePlaylist, SourceTrack
+from navidrome.providers.base import ProviderError, SourcePlaylist, SourceTrack
 
 _NEXT_DATA = re.compile(
     r'<script[^>]*\bid="__NEXT_DATA__"[^>]*>(?P<json>.*?)</script>', re.DOTALL | re.IGNORECASE
