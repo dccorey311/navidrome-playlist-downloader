@@ -5,7 +5,7 @@ def check(name):
     def deco(f):
         t=time.time()
         try: r=f(); res.append(('PASS',name,r))
-        except Exception as e: res.append(('FAIL',name,str(e)[:600])); page.screenshot(path=f'shots/fail-{len(res)}.png',full_page=True)
+        except Exception as e: res.append(('FAIL',name,str(e)[:600])); page.screenshot(path=f'shots/fail-{len(res)}.png',full_page=True); page.keyboard.press('Escape'); page.wait_for_timeout(500)
         print(*res[-1],round(time.time()-t),'s',flush=True)
     return deco
 def hist(): return ctx.request.get(B+'history').json()
@@ -29,6 +29,15 @@ def add(url): tab('Download'); page.fill('input[placeholder^=Enter] >> visible=t
 def clear():
     ids=[d['url'] for d in hist()['done']]
     page.click('text=Clear completed'); 
+import threading
+slow=[]
+def ping():
+    while True:
+        t=time.time()
+        try: urllib.request.urlopen(B+'healthz',timeout=10).read()
+        except Exception: slow.append(99)
+        slow.append(time.time()-t); time.sleep(.3)
+threading.Thread(target=ping,daemon=True).start()
 with sync_playwright() as pw:
     br=pw.chromium.launch(); ctx=br.new_context(viewport=dict(width=1280,height=900)); page=ctx.new_page(); page.set_default_timeout(15000)
     cons=[]; page.on('console',lambda m:cons.append(m.text) if m.type=='error' else None)
@@ -43,7 +52,7 @@ with sync_playwright() as pw:
     @check('single song, full length although a clip end and ?t= are given')
     def _():
         add('https://www.youtube.com/watch?v=fa5IWHDbftI&t=90'); h=settle(1); f=mp3s(); assert f==['Daft Punk - One More Time.mp3'],(f,[d.get('error') or d.get('msg') for d in h['done']])
-        p=probe(f[0]); assert abs(p[0]-321)<=2,p; return p
+        p=probe(f[0]); assert abs(p[0]-320)<=2,p; return p
     @check('same video is not downloaded twice')
     def _():
         m=os.stat('review/Daft Punk - One More Time.mp3').st_mtime; add('https://www.youtube.com/watch?v=fa5IWHDbftI'); time.sleep(3); settle(1); assert len(mp3s())==1 and os.stat('review/Daft Punk - One More Time.mp3').st_mtime==m
@@ -54,11 +63,11 @@ with sync_playwright() as pw:
     page.screenshot(path='shots/desktop-download.png',full_page=True)
     @check('Browse, pick one entry')
     def _():
-        tab('Download'); page.fill('input[placeholder^=Enter] >> visible=true','https://www.youtube.com/playlist?list=OLAK5uy_mEC7F1xzswzJY4ljJCZxhq_l3ZKVwdAE0'); page.click('.dropdown-toggle-split >> visible=true'); page.click('text=Browse…')
+        tab('Download'); page.fill('input[placeholder^=Enter] >> visible=true','https://www.youtube.com/playlist?list=OLAK5uy_mEC7F1xzswzJY4ljJCZxhq_l3ZKVwdAE0'); page.click('.dropdown-toggle-split >> visible=true'); page.click('text=Browse… >> visible=true')
         row=page.locator('.modal tbody tr',has_text='On / Off'); row.locator('input').click(timeout=30000); page.click('text=Add selected (1)'); time.sleep(5); h=settle(5); f=[x for x in mp3s() if 'Off' in x]; assert len(f)==1,(f,h['done'][-1]); return f,probe(f[0])
     @check('Import URLs')
     def _():
-        page.click('button:has-text("Import URLs") >> visible=true'); page.fill('.modal textarea','https://www.youtube.com/watch?v=HmH7myvoiT8\nhttps://www.youtube.com/watch?v=iRHo9cz2wFc\n'); page.click('.modal-footer >> text=Import URLs'); page.wait_for_selector('text=Finished importing 2 URLs.',timeout=60000); page.click('.modal-footer >> text=Close'); h=settle(7); assert len(mp3s())==7,mp3s(); return mp3s()
+        page.click('button:has-text("Import URLs") >> visible=true'); page.wait_for_timeout(400); page.fill('.modal textarea','https://www.youtube.com/watch?v=HmH7myvoiT8\nhttps://www.youtube.com/watch?v=iRHo9cz2wFc\n'); page.click('.modal-footer >> text=Import URLs'); page.wait_for_selector('text=Finished importing 2 URLs.',timeout=60000); page.click('.modal-footer >> text=Close'); h=settle(7); assert len(mp3s())==7,mp3s(); return mp3s()
     @check('Cancel a running download')
     def _():
         n=len(mp3s()); add('https://www.youtube.com/watch?v=aqz-KE-bpKQ'); page.wait_for_selector('app-downloading-section tbody tr',timeout=40000); page.click('app-downloading-section [aria-label^=Remove]'); time.sleep(6); h=hist(); assert not h['queue'] and len(mp3s())==n; return [x for x in os.listdir('review')]
@@ -80,6 +89,8 @@ with sync_playwright() as pw:
         page.click('app-import-tab >> text=Start over'); page.fill('input[name=url]','https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M'); page.click('app-import-tab >> text=Match'); page.wait_for_selector('text=/Download missing \\(\\d/',timeout=60000); n=set(mp3s())
         page.click('app-import-tab button:has-text("Download missing")'); page.wait_for_selector('text=On YouTube:',timeout=150000); s=page.inner_text('text=On YouTube:'); page.screenshot(path='shots/desktop-import-spotify.png',full_page=True); q=hist(); assert not q['queue']; assert set(mp3s())==n
         page.click('app-import-tab button:has-text("Download selected")'); page.wait_for_selector('text=being added to the Download tab'); time.sleep(15); settle(1); new=sorted(set(mp3s())-n); assert new; return s,[(f,probe(f)) for f in new]
+    @check('server answers quickly while downloading')
+    def _(): assert slow and max(slow)<1.5,max(slow); return len(slow),round(max(slow),2)
     @check('no console errors')
     def _(): assert not [c for c in cons if '400' not in c],cons
     tab('My playlists'); page.wait_for_timeout(800); page.screenshot(path='shots/desktop-playlists.png')

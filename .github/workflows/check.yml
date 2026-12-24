@@ -15,7 +15,8 @@ jobs:
           docker network create navi; mkdir -p review
           docker run -d --name navidrome --network navi -v "$PWD/app/tests:/t/tests" -v "$PWD/check:/c" -p 4533:4533 -e PYTHONPATH=/t --entrypoint python3 app:check /c/navi.py
           docker run -d --name app --network navi -p 8081:8081 -v "$PWD/review:/downloads" -e UID=3000 -e GID=3000 \
-            -e NAVIDROME_URL=http://navidrome:4533 -e MAX_PLAYLIST_TRACKS=5 app:check
+            -e NAVIDROME_URL=http://navidrome:4533 -e MAX_PLAYLIST_TRACKS=5 -e ALLOW_PRIVATE_ADDRESSES=true \
+            -e PYTHONPATH=/plug -v "$PWD/check/plug:/plug:ro" app:check
           pip install -q playwright && playwright install --with-deps chromium >/dev/null
           for _ in $(seq 40); do curl -sf localhost:8081/healthz && break; sleep 1; done
       - run: python check/check.py
