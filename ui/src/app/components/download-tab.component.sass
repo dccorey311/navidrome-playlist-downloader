@@ -1,0 +1,82 @@
+@use '../styles/sections'
+
+.add-url-box
+    max-width: 960px
+    margin: 2.5rem auto
+
+// Download + dropdown toggle fused into one split button. Bootstrap's radius
+// rules only look at direct children of .input-group / .btn-group, so where the
+// pair sits as a middle child of the input group both buttons are squared off
+// by hand: flat against the URL field on the left
+// and flat between each other. (Not :first-child / :last-child: the last child
+// of the idle group is the dropdown menu, not the toggle.) Inside the narrow
+// layout's btn-group Bootstrap does this itself.
+.input-group > .download-split > .btn
+  border-radius: 0
+
+// In the narrow layout's full-width btn-group the pair stretches like the
+// other buttons; the toggle keeps its own (narrow) width.
+.btn-group > .download-split
+  flex: 1 1 auto
+
+  > .btn:first-child
+    flex: 1 1 auto
+
+  > .dropdown-toggle-split
+    flex: 0 0 auto
+
+.add-progress-btn
+  min-width: 9.5rem
+  cursor: default
+
+.add-cancel-btn
+  min-width: 3.25rem
+
+.cookie-btn
+  flex: 1 1 auto
+  background-color: var(--bs-secondary-bg)
+  border-color: var(--bs-border-color)
+  color: var(--bs-emphasis-color)
+
+  &:hover
+    background-color: var(--bs-tertiary-bg)
+    border-color: var(--bs-secondary)
+    color: var(--bs-emphasis-color)
+
+  &.disabled
+    opacity: 0.65
+    pointer-events: none
+
+.cookie-active-btn
+  flex: 1 1 auto
+  background-color: var(--bs-success-bg-subtle)
+  border-color: var(--bs-success-border-subtle)
+  color: var(--bs-success-text-emphasis)
+
+  &:hover
+    background-color: var(--bs-success-bg-subtle)
+    border-color: var(--bs-success)
+    color: var(--bs-success-text-emphasis)
+
+  &.disabled
+    opacity: 0.65
+    pointer-events: none
+
+.action-group-label
+  font-size: 0.7rem
+  text-transform: uppercase
+  letter-spacing: 0.05em
+  color: var(--bs-secondary-color)
+  margin-bottom: 0.4rem
+
+.cookie-status
+  font-size: 0.8rem
+  margin-top: 0.35rem
+  color: var(--bs-secondary-color)
+
+  &.active
+    color: var(--bs-success-text-emphasis)
+
+.fixed-settings
+  margin-bottom: 1.75rem
+  color: var(--bs-secondary-color)

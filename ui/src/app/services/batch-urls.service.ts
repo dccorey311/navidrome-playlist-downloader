@@ -1,4 +1,5 @@
 import { inject, Injectable } from '@angular/core';
+import { copyText, saveFile } from '../clipboard';
 import { DownloadsService } from './downloads.service';
 import { ToastService } from './toast.service';
 
@@ -37,15 +38,7 @@ export class BatchUrlsService {
       this.toasts.info('No URLs found for the selected filter.');
       return;
     }
-    const blob = new Blob([urls.join('\n')], { type: 'text/plain' });
-    const downloadUrl = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = downloadUrl;
-    a.download = 'metube_urls.txt';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.URL.revokeObjectURL(downloadUrl);
+    saveFile('playlist_downloader_urls.txt', urls.join('\n'), 'text/plain');
   }
 
   copy(filter: BatchUrlFilter): void {
@@ -54,8 +47,7 @@ export class BatchUrlsService {
       this.toasts.info('No URLs found for the selected filter.');
       return;
     }
-    navigator.clipboard
-      .writeText(urls.join('\n'))
+    copyText(urls.join('\n'))
       .then(() => this.toasts.success('URLs copied to clipboard.'))
       .catch(() => this.toasts.error('Failed to copy URLs.'));
   }

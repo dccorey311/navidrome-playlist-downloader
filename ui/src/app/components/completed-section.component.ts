@@ -26,6 +26,7 @@ import {
 import { NgbTooltip } from '@ng-bootstrap/ng-bootstrap';
 import { Observable, from, merge, mergeMap, tap } from 'rxjs';
 import { actionError } from '../action-result';
+import { copyText } from '../clipboard';
 import {
   catalogTypes,
   downloadTypeLabel,
@@ -474,26 +475,9 @@ export class CompletedSectionComponent {
     };
     const fail = (err?: unknown) => {
       console.error('Clipboard write failed:', err);
-      this.toasts.error('Failed to copy to clipboard. Your browser may require HTTPS for clipboard access.');
+      this.toasts.error('Failed to copy to clipboard.');
     };
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(text).then(done).catch(fail);
-    } else {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-        done();
-      } catch (e) {
-        fail(e);
-      }
-    }
+    copyText(text).then(done).catch(fail);
   }
 
   isErrorExpanded(id: string): boolean {

@@ -19,22 +19,23 @@ self.addEventListener("fetch", (event) => {
 
       event.respondWith(
         (async () => {
-          await Promise.all(
-            matches.map((url) => {
-              return fetch(`${basePath}/add`, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                },
-                body: JSON.stringify({
-                  url,
-                  quality: "best",
-                  format: "any",
-                  auto_start: true,
-                }),
-              });
-            })
-          );
+          // The token every change needs. Without a login there is none: the
+          // page the redirect leads to asks for one, and nothing is queued.
+          const session = await fetch(`${basePath}/api/session`).then((r) => r.json());
+          if (session.authenticated) {
+            await Promise.all(
+              matches.map((url) =>
+                fetch(`${basePath}/add`, {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    "X-CSRF-Token": session.csrf_token,
+                  },
+                  body: JSON.stringify({ url }),
+                })
+              )
+            );
+          }
           return Response.redirect(basePath || "/", 303);
         })()
       );

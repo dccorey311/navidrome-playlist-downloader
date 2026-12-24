@@ -12,36 +12,6 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 // hit with hundreds at a time when a list is long.
 export const ADD_REQUEST_CONCURRENCY = 4;
 
-export interface AddDownloadPayload {
-  url: string;
-  downloadType: string;
-  codec: string;
-  quality: string;
-  format: string;
-  folder: string;
-  customNamePrefix: string;
-  playlistItemLimit: number;
-  autoStart: boolean;
-  splitByChapters: boolean;
-  sponsorblock: boolean;
-  audioTags: string;
-  chapterTemplate: string;
-  subtitleLanguage: string;
-  subtitleMode: string;
-  ytdlOptionsPresets: string[];
-  ytdlOptionsOverrides: string;
-  clipStart?: string;
-  clipEnd?: string;
-  videoPassword?: string;
-}
-
-export interface BrowsePayload {
-  url: string;
-  playlistItemLimit: number;
-  ytdlOptionsPresets: string[];
-  ytdlOptionsOverrides: string;
-}
-
 export interface BrowseEntry {
   url: string;
   title: string;
@@ -70,9 +40,8 @@ export class DownloadsService {
   updated = new Subject<void>();
 
   configuration: Record<string, unknown> = {};
-  // The download options the server offers; null until it sends them.
+  // Words for the type, quality and format columns; null until the server sends them.
   formats: FormatCatalog | null = null;
-  customDirs: Record<string, string[]> = {};
 
   constructor() {
     this.socket.fromEvent('all')
@@ -148,13 +117,6 @@ export class DownloadsService {
       this.configuration = data;
       this.configurationChanged.next(data);
     });
-    this.socket.fromEvent('custom_dirs')
-    .pipe(takeUntilDestroyed())
-    .subscribe((strdata: string) => {
-      const data = JSON.parse(strdata);
-      console.debug("got custom_dirs:", data);
-      this.customDirs = data;
-    });
     this.socket.fromEvent('ytdl_options_changed')
     .pipe(takeUntilDestroyed())
     .subscribe((strdata: string) => {
@@ -168,55 +130,17 @@ export class DownloadsService {
       ? error.error.message
       : (typeof error.error === 'string'
           ? error.error
-          : (error.error?.msg || error.message || 'Request failed'));
+          : (error.error?.msg || error.error?.error || error.message || 'Request failed'));
     return of({ status: 'error', msg });
   }
 
-  public add(payload: AddDownloadPayload) {
-    const body: Record<string, unknown> = {
-      url: payload.url,
-      download_type: payload.downloadType,
-      codec: payload.codec,
-      quality: payload.quality,
-      format: payload.format,
-      folder: payload.folder,
-      custom_name_prefix: payload.customNamePrefix,
-      playlist_item_limit: payload.playlistItemLimit,
-      auto_start: payload.autoStart,
-      split_by_chapters: payload.splitByChapters,
-      sponsorblock: payload.sponsorblock,
-      audio_tags: payload.audioTags,
-      chapter_template: payload.chapterTemplate,
-      subtitle_language: payload.subtitleLanguage,
-      subtitle_mode: payload.subtitleMode,
-      ytdl_options_presets: payload.ytdlOptionsPresets,
-      ytdl_options_overrides: payload.ytdlOptionsOverrides,
-    };
-    const cs = payload.clipStart?.trim();
-    const ce = payload.clipEnd?.trim();
-    if (cs) body['clip_start'] = cs;
-    if (ce) body['clip_end'] = ce;
-    if (payload.videoPassword) body['video_password'] = payload.videoPassword;
-    return this.http.post<Status>('add', body).pipe(
-      catchError(this.handleHTTPError)
-    );
+  // The server decides everything else about a download.
+  public add(url: string) {
+    return this.http.post<Status>('add', { url }).pipe(catchError(this.handleHTTPError));
   }
 
-  public browse(payload: BrowsePayload): Observable<BrowseResult> {
-    return this.http.post<BrowseResult>('browse', {
-      url: payload.url,
-      playlist_item_limit: payload.playlistItemLimit,
-      ytdl_options_presets: payload.ytdlOptionsPresets,
-      ytdl_options_overrides: payload.ytdlOptionsOverrides,
-    }).pipe(
-      catchError(this.handleHTTPError)
-    );
-  }
-
-  public getPresets() {
-    return this.http.get<{ presets: string[] }>('presets').pipe(
-      catchError(() => of({ presets: [] }))
-    );
+  public browse(url: string): Observable<BrowseResult> {
+    return this.http.post<BrowseResult>('browse', { url }).pipe(catchError(this.handleHTTPError));
   }
 
   public retry(id: string) {

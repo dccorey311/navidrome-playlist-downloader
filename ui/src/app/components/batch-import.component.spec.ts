@@ -2,7 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
 import { Subject } from 'rxjs';
 import { BatchImportComponent } from './batch-import.component';
-import { AddDownloadPayload, DownloadsService } from '../services/downloads.service';
+import { DownloadsService } from '../services/downloads.service';
 import { Status } from '../interfaces';
 
 describe('BatchImportComponent', () => {
@@ -11,9 +11,9 @@ describe('BatchImportComponent', () => {
   beforeEach(async () => {
     requests = [];
     const downloads = {
-      add: (payload: AddDownloadPayload) => {
+      add: (url: string) => {
         const result = new Subject<Status>();
-        requests.push({ url: payload.url, result });
+        requests.push({ url, result });
         return result;
       },
     };
@@ -28,7 +28,6 @@ describe('BatchImportComponent', () => {
 
   function create(text: string) {
     const fixture = TestBed.createComponent(BatchImportComponent);
-    fixture.componentInstance.buildPayload = (url) => ({ url }) as AddDownloadPayload;
     fixture.componentInstance.text = text;
     fixture.detectChanges();
     return fixture.componentInstance;
@@ -39,7 +38,7 @@ describe('BatchImportComponent', () => {
     requests[i].result.complete();
   };
 
-  it('queues each non-blank line with the form settings, four at a time', () => {
+  it('queues each non-blank line, four at a time', () => {
     const importer = create('a\n\n  b  \r\nc\nd\ne\nf\n');
     importer.start();
 

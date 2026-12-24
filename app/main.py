@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from watchfiles import awatch
 
 import bg_tasks
+import format_catalog
 from ytdl import DownloadQueueNotifier, DownloadQueue, Download
 from feeds import browse_playlist
 from navidrome import server as navidrome_server
@@ -876,6 +877,8 @@ async def connect(sid, environ):
     # reason. 'all' goes out first: the UI populates its state from it before
     # the finer-grained events that may follow.
     await sio.emit('all', serializer.encode(dqueue.get()), to=sid)
+    # Words the type, quality and format columns, for old downloads too.
+    await sio.emit('formats', serializer.encode(format_catalog.public_catalog()), to=sid)
     await sio.emit('configuration', serializer.encode(config.frontend_safe()), to=sid)
     # The slower ytdl-options emit must NOT be awaited here: the
     # connect ACK is sent only when this handler returns, so awaiting it
@@ -887,8 +890,8 @@ async def connect(sid, environ):
 @routes.get(config.URL_PREFIX)
 async def index(request):
     response = web.FileResponse(os.path.join(config.BASE_DIR, 'ui/dist/metube/browser/index.html'))
-    if 'metube_theme' not in request.cookies:
-        response.set_cookie('metube_theme', config.DEFAULT_THEME)
+    if 'theme' not in request.cookies:
+        response.set_cookie('theme', config.DEFAULT_THEME)
     return response
 
 @routes.get(config.URL_PREFIX + 'robots.txt')

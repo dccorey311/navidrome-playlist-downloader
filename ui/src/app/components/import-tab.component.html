@@ -1,0 +1,170 @@
+<div class="container container-xl py-4">
+  @switch (shown()) {
+    @case ('import') {
+      <section class="panel">
+        <h1>Import a playlist</h1>
+        <p class="text-body-secondary">
+          Paste a public Spotify or YouTube Music playlist link. Its songs are matched against your Navidrome library.
+        </p>
+        <form class="d-flex flex-wrap gap-2" (ngSubmit)="startImport()">
+          <input
+            class="form-control grow"
+            name="url"
+            type="url"
+            inputmode="url"
+            placeholder="https://open.spotify.com/playlist/…"
+            required
+            maxlength="2048"
+            aria-label="Playlist link"
+            [(ngModel)]="url"
+          />
+          <button type="submit" class="btn btn-primary" [disabled]="importing()">Match</button>
+        </form>
+        @if (importError()) {
+          <p class="text-danger mt-3 mb-0" role="alert">{{ importError() }}</p>
+        }
+        @if (progress(); as job) {
+          <p class="mt-3 mb-2" role="status">
+            @if (job.total) {
+              Matching {{ job.done }} / {{ job.total }} tracks…
+            } @else {
+              Reading playlist…
+            }
+          </p>
+          <div class="progress" role="progressbar" [attr.aria-valuenow]="progressPercent()" aria-valuemin="0" aria-valuemax="100">
+            <div class="progress-bar" [style.width.%]="progressPercent()"></div>
+          </div>
+        }
+      </section>
+    }
+    @case ('review') {
+      <section class="panel">
+        <h1>Review: {{ job()?.playlist_name || 'playlist' }}</h1>
+        @for (warning of job()?.warnings; track $index) {
+          <p class="text-warning-emphasis mb-1">{{ warning }}</p>
+        }
+        <div class="d-flex flex-wrap gap-2 my-3">
+          <span class="status matched"><b>{{ counts().matched }}</b> matched</span>
+          <span class="status uncertain"><b>{{ counts().uncertain }}</b> uncertain</span>
+          <span class="status missing"><b>{{ counts().missing }}</b> missing</span>
+          <span class="status"><b>{{ selected().length }}</b> selected</span>
+        </div>
+        <div class="d-flex flex-wrap gap-2">
+          <div class="btn-group" role="group" aria-label="Filter by status">
+            @for (choice of filters; track choice.id) {
+              <button
+                type="button"
+                class="btn btn-sm btn-outline-secondary"
+                [class.active]="filter() === choice.id"
+                [attr.aria-pressed]="filter() === choice.id"
+                (click)="filter.set(choice.id)"
+              >{{ choice.label }}</button>
+            }
+          </div>
+          <button type="button" class="btn btn-sm btn-secondary" (click)="selectAll('matched', true)">Tick all matched</button>
+          <button type="button" class="btn btn-sm btn-secondary" (click)="selectAll('uncertain', false)">Untick all uncertain</button>
+        </div>
+      </section>
+
+      <div class="tracks">
+        @for (row of shownRows(); track row.index) {
+          <div class="track {{ row.status }}">
+            <input
+              type="checkbox"
+              class="form-check-input"
+              [checked]="row.selected"
+              [disabled]="row.status === 'missing'"
+              [attr.aria-label]="'Include ' + row.source.title"
+              (change)="select(row, $any($event.target).checked)"
+            />
+            <div class="song">
+              <div>{{ row.source.title }}</div>
+              <div class="sub">{{ sourceLine(row) }}</div>
+            </div>
+            <div class="song match">
+              @if (row.candidates[row.choice]; as match) {
+                <div>{{ match.title }}</div>
+                <div class="sub">{{ matchLine(match) }}</div>
+                @if (row.candidates.length > 1) {
+                  <select
+                    class="form-select form-select-sm mt-1"
+                    aria-label="Choose a different match"
+                    (change)="choose(row, $any($event.target).value)"
+                  >
+                    @for (candidate of row.candidates; track candidate.id; let i = $index) {
+                      <option [value]="i" [selected]="i === row.choice">{{ candidateLabel(candidate) }}</option>
+                    }
+                  </select>
+                }
+              } @else {
+                <div class="sub">Not in the library</div>
+              }
+            </div>
+            <span class="status {{ row.status }}">{{
+              row.candidates[row.choice] ? percent(row.candidates[row.choice]) : 'missing'
+            }}</span>
+          </div>
+        }
+      </div>
+
+      <section class="panel">
+        <h2>Create playlist</h2>
+        <label class="form-label w-100">
+          Playlist name
+          <input class="form-control mt-1" maxlength="200" [ngModel]="name()" (ngModelChange)="name.set($event)" />
+        </label>
+        @if (conflict()) {
+          <div class="alert alert-warning">
+            <p class="mb-2">You already have a playlist with this name.</p>
+            <label class="me-3">
+              <input type="radio" class="form-check-input" name="conflict" [checked]="onConflict() === 'new'" (change)="onConflict.set('new')" />
+              Create new anyway
+            </label>
+            <label>
+              <input type="radio" class="form-check-input" name="conflict" [checked]="onConflict() === 'append'" (change)="onConflict.set('append')" />
+              Append to existing
+            </label>
+          </div>
+        }
+        <label class="d-block mb-3">
+          <input type="checkbox" class="form-check-input" [checked]="isPublic()" (change)="isPublic.set($any($event.target).checked)" />
+          Make public
+        </label>
+        <div class="d-flex flex-wrap gap-2">
+          <button type="button" class="btn btn-primary" [disabled]="creating() || selected().length === 0" (click)="create()">Create playlist</button>
+          <button type="button" class="btn btn-secondary" (click)="startOver()">Start over</button>
+        </div>
+        @if (createError()) {
+          <p class="text-danger mt-3 mb-0" role="alert">{{ createError() }}</p>
+        }
+      </section>
+
+      @if (missing().length) {
+        <section class="panel">
+          <h2>Missing from the library ({{ missing().length }})</h2>
+          <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+            <button type="button" class="btn btn-secondary" (click)="copyMissing()">Copy list</button>
+            <button type="button" class="btn btn-secondary" (click)="downloadCsv()">Download CSV</button>
+            <span class="text-body-secondary" role="status">{{ copyStatus() }}</span>
+          </div>
+          <ol class="missing-list">
+            @for (row of missing(); track row.index) {
+              <li>{{ missingLine(row) }}</li>
+            }
+          </ol>
+        </section>
+      }
+    }
+    @case ('done') {
+      <section class="panel">
+        <h1>Done</h1>
+        <p>{{ createdText() }}</p>
+        <div class="d-flex flex-wrap gap-2">
+          <a class="btn btn-primary" [href]="created()?.url" target="_blank" rel="noopener noreferrer">Open in Navidrome</a>
+          <a class="btn btn-secondary" href="#/review">Back to review</a>
+          <a class="btn btn-secondary" href="#/import">Import another</a>
+        </div>
+      </section>
+    }
+  }
+</div>

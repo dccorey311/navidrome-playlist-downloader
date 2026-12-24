@@ -1,0 +1,95 @@
+<header class="topbar">
+  <div class="container-fluid topbar-row">
+    <a class="brand" href="#/download">
+      <img src="assets/icons/icon.svg" alt="" width="32" height="32" />
+      Playlist Downloader
+    </a>
+    <nav class="tabs" aria-label="Main">
+      @for (item of tabs; track item.id) {
+        <a
+          [href]="link(item.id)"
+          [class.active]="tab() === item.id"
+          [attr.aria-current]="tab() === item.id ? 'page' : null"
+          >{{ item.label }}</a
+        >
+      }
+    </nav>
+    <div class="download-metrics">
+      @if (active > 0) {
+        <div class="metric">
+          <fa-icon [icon]="faDownload" class="text-primary" />
+          <span>{{ active }} downloading</span>
+        </div>
+      }
+      @if (queued > 0) {
+        <div class="metric">
+          <fa-icon [icon]="faClock" class="text-warning" />
+          <span>{{ queued }} queued</span>
+        </div>
+      }
+      @if (completed > 0) {
+        <div class="metric">
+          <fa-icon [icon]="faCheck" class="text-success" />
+          <span>{{ completed }} completed</span>
+        </div>
+      }
+      @if (failed > 0) {
+        <div class="metric">
+          <fa-icon [icon]="faTimesCircle" class="text-danger" />
+          <span>{{ failed }} failed</span>
+        </div>
+      }
+      @if ((speed | speed) !== '') {
+        <div class="metric">
+          <fa-icon [icon]="faTachometerAlt" class="text-info" />
+          <span>{{ speed | speed }}</span>
+        </div>
+      }
+    </div>
+    <div class="account">
+      <div ngbDropdown placement="bottom-end">
+        <button type="button" class="btn btn-link text-body px-2" id="theme-select" aria-label="Theme" ngbDropdownToggle>
+          <fa-icon [icon]="theme.active().icon" />
+        </button>
+        <div aria-labelledby="theme-select" ngbDropdownMenu>
+          @for (choice of theme.themes; track choice.id) {
+            <button
+              type="button"
+              class="d-flex align-items-center"
+              [class.active]="theme.active() === choice"
+              ngbDropdownItem
+              (click)="theme.choose(choice)"
+            >
+              <fa-icon [icon]="choice.icon" class="me-2 opacity-50" />
+              {{ choice.displayName }}
+              @if (theme.active() === choice) {
+                <fa-icon [icon]="faCheck" class="ms-auto ps-3" />
+              }
+            </button>
+          }
+        </div>
+      </div>
+      <span class="username" [title]="session.info()?.username">{{ session.info()?.username }}</span>
+      <button type="button" class="btn btn-sm btn-outline-secondary text-nowrap" (click)="session.logout()">Log out</button>
+    </div>
+  </div>
+</header>
+
+<!-- Hidden rather than removed, so a review in progress survives a look at another tab. -->
+<main>
+  <app-download-tab [hidden]="tab() !== 'download'" />
+  <app-import-tab [page]="importPage()" [hidden]="tab() !== 'import'" />
+  @if (tab() === 'playlists') {
+    <app-playlists-tab [playlistId]="playlistId()" />
+  }
+</main>
+
+<footer class="footer">
+  @if (version(); as v) {
+    <span>yt-dlp <code>{{ v['yt-dlp'] }}</code></span>
+    <span>Playlist Downloader <code>{{ v.version }}</code></span>
+  }
+  <a href="https://github.com/dccorey311/navidrome-playlist-downloader" target="_blank" rel="noopener noreferrer">
+    <fa-icon [icon]="faGithub" /> Source code
+  </a>
+</footer>

@@ -595,13 +595,13 @@ async def test_connect_dispatches_slow_finish_events_off_the_ack_path(mock_dqueu
     await main.connect('sid-1', logged_in)
 
     assert not called
-    assert emitted == ['all', 'configuration']
+    assert emitted == ['all', 'formats', 'configuration']
 
     for _ in range(100):
         if 'ytdl_options_changed' in emitted:
             break
         await asyncio.sleep(0.01)
-    assert emitted == ['all', 'configuration', 'ytdl_options_changed']
+    assert emitted == ['all', 'formats', 'configuration', 'ytdl_options_changed']
 
 
 @pytest.mark.parametrize("content_type, sandboxed", [

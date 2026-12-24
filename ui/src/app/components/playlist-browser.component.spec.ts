@@ -1,16 +1,11 @@
 import { TestBed } from '@angular/core/testing';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
 import { Observable, of } from 'rxjs';
-import { BrowsePayload, BrowseResult, DownloadsService } from '../services/downloads.service';
+import { BrowseResult, DownloadsService } from '../services/downloads.service';
 import { Download } from '../interfaces';
 import { PlaylistBrowserComponent } from './playlist-browser.component';
 
-const payload: BrowsePayload = {
-  url: 'https://example.com/playlist',
-  playlistItemLimit: 10,
-  ytdlOptionsPresets: ['Preset A'],
-  ytdlOptionsOverrides: '',
-};
+const url = 'https://example.com/playlist';
 
 describe('PlaylistBrowserComponent', () => {
   let browse: ReturnType<typeof vi.fn>;
@@ -20,7 +15,7 @@ describe('PlaylistBrowserComponent', () => {
   const setup = (result: Observable<BrowseResult>) => {
     browse.mockReturnValue(result);
     const fixture = TestBed.createComponent(PlaylistBrowserComponent);
-    fixture.componentInstance.payload = payload;
+    fixture.componentInstance.url = url;
     fixture.detectChanges();
     return fixture;
   };
@@ -53,9 +48,9 @@ describe('PlaylistBrowserComponent', () => {
     }).compileComponents();
   });
 
-  it('sends the payload to the browse request', () => {
+  it('sends the URL to the browse request', () => {
     setup(of(okResult));
-    expect(browse).toHaveBeenCalledWith(payload);
+    expect(browse).toHaveBeenCalledWith(url);
   });
 
   it('renders the title, entry count, entries and durations', () => {

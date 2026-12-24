@@ -2,7 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { provideHttpClient, HttpErrorResponse } from '@angular/common/http';
 import { provideHttpClientTesting, HttpTestingController } from '@angular/common/http/testing';
 import { Subject } from 'rxjs';
-import { DownloadsService, AddDownloadPayload, BrowsePayload } from './downloads.service';
+import { DownloadsService } from './downloads.service';
 import { MeTubeSocket } from './metube-socket.service';
 import { Download } from '../interfaces';
 
@@ -22,31 +22,6 @@ class MeTubeSocketStub {
     }
     this.subjects[event].next(data);
   }
-}
-
-function basePayload(): AddDownloadPayload {
-  return {
-    url: 'https://example.com/v',
-    downloadType: 'video',
-    codec: 'auto',
-    quality: 'best',
-    format: 'any',
-    folder: '',
-    customNamePrefix: '',
-    playlistItemLimit: 0,
-    autoStart: true,
-    splitByChapters: false,
-    sponsorblock: false,
-    audioTags: 'with_cover',
-    chapterTemplate: '',
-    subtitleLanguage: 'en',
-    subtitleMode: 'prefer_manual',
-    ytdlOptionsPresets: [],
-    ytdlOptionsOverrides: '',
-    clipStart: '',
-    clipEnd: '',
-    videoPassword: '',
-  };
 }
 
 describe('DownloadsService', () => {
@@ -69,77 +44,6 @@ describe('DownloadsService', () => {
     httpMock = TestBed.inject(HttpTestingController);
   });
 
-  it('add() posts snake_case fields matching backend', () => {
-    service.add(basePayload()).subscribe();
-    const req = httpMock.expectOne('add');
-    expect(req.request.method).toBe('POST');
-    expect(req.request.body).toEqual(
-      expect.objectContaining({
-        url: 'https://example.com/v',
-        download_type: 'video',
-        codec: 'auto',
-        quality: 'best',
-        format: 'any',
-        playlist_item_limit: 0,
-        auto_start: true,
-        split_by_chapters: false,
-        audio_tags: 'with_cover',
-        chapter_template: '',
-        subtitle_language: 'en',
-        subtitle_mode: 'prefer_manual',
-        ytdl_options_presets: [],
-        ytdl_options_overrides: '',
-      }),
-    );
-    req.flush({ status: 'ok' });
-  });
-
-  it('add() sends clip_start and clip_end when set', () => {
-    service
-      .add({
-        ...basePayload(),
-        clipStart: '1:00',
-        clipEnd: '2:00',
-      })
-      .subscribe();
-    const req = httpMock.expectOne('add');
-    expect(req.request.body).toEqual(
-      expect.objectContaining({
-        clip_start: '1:00',
-        clip_end: '2:00',
-      }),
-    );
-    req.flush({ status: 'ok' });
-  });
-
-  it('add() sends video_password unchanged (not trimmed) when set', () => {
-    service
-      .add({
-        ...basePayload(),
-        videoPassword: ' s3cret',
-      })
-      .subscribe();
-    const req = httpMock.expectOne('add');
-    expect(req.request.body).toEqual(
-      expect.objectContaining({
-        video_password: ' s3cret',
-      }),
-    );
-    req.flush({ status: 'ok' });
-  });
-
-  it('add() omits video_password when empty or unset', () => {
-    service.add(basePayload()).subscribe();
-    let req = httpMock.expectOne('add');
-    expect(req.request.body).not.toHaveProperty('video_password');
-    req.flush({ status: 'ok' });
-
-    service.add({ ...basePayload(), videoPassword: undefined }).subscribe();
-    req = httpMock.expectOne('add');
-    expect(req.request.body).not.toHaveProperty('video_password');
-    req.flush({ status: 'ok' });
-  });
-
   it('keeps the format catalog the server sends on connect', () => {
     const seen: unknown[] = [];
     service.formatsChanged.subscribe(c => seen.push(c));
@@ -152,15 +56,6 @@ describe('DownloadsService', () => {
     expect(seen).toEqual([catalog]);
   });
 
-  it('getPresets() fetches configured preset names', () => {
-    service.getPresets().subscribe((result) => {
-      expect(result).toEqual({ presets: ['Preset A'] });
-    });
-    const req = httpMock.expectOne('presets');
-    expect(req.request.method).toBe('GET');
-    req.flush({ presets: ['Preset A'] });
-  });
-
   it('retry() posts the failed download id', () => {
     service.retry('https://example.com/v').subscribe();
     const req = httpMock.expectOne('retry');
@@ -169,32 +64,28 @@ describe('DownloadsService', () => {
     req.flush({ status: 'ok' });
   });
 
-  it('browse() posts snake_case fields matching backend', () => {
-    const payload: BrowsePayload = {
-      url: 'https://example.com/playlist',
-      playlistItemLimit: 25,
-      ytdlOptionsPresets: ['Preset A'],
-      ytdlOptionsOverrides: '{"a":1}',
-    };
+  it('add() and browse() send the URL and nothing else', () => {
+    localStorage.setItem('metube_clip_end', '1:06');
     const entries = [{ url: 'https://example.com/v1', title: 'One', duration: 61 }];
     let result: unknown;
-    service.browse(payload).subscribe((r) => (result = r));
-    const req = httpMock.expectOne('browse');
-    expect(req.request.method).toBe('POST');
-    expect(req.request.body).toEqual({
-      url: 'https://example.com/playlist',
-      playlist_item_limit: 25,
-      ytdl_options_presets: ['Preset A'],
-      ytdl_options_overrides: '{"a":1}',
-    });
-    req.flush({ status: 'ok', title: 'List', entries });
+    service.add('https://example.com/v').subscribe();
+    service.browse('https://example.com/playlist').subscribe((r) => (result = r));
+
+    const add = httpMock.expectOne('add');
+    expect(add.request.method).toBe('POST');
+    expect(add.request.body).toEqual({ url: 'https://example.com/v' });
+    add.flush({ status: 'ok' });
+    const browse = httpMock.expectOne('browse');
+    expect(browse.request.body).toEqual({ url: 'https://example.com/playlist' });
+    browse.flush({ status: 'ok', title: 'List', entries });
     expect(result).toEqual({ status: 'ok', title: 'List', entries });
+    localStorage.clear();
   });
 
   it('browse() surfaces HTTP errors as a status object', () => {
     let result: unknown;
     service
-      .browse({ url: 'u', playlistItemLimit: 0, ytdlOptionsPresets: [], ytdlOptionsOverrides: '' })
+      .browse('u')
       .subscribe((r) => (result = r));
     httpMock
       .expectOne('browse')
@@ -470,11 +361,6 @@ describe('DownloadsService', () => {
   it('socket configuration updates configuration', () => {
     socket.emit('configuration', JSON.stringify({ CUSTOM_DIRS: true }));
     expect(service.configuration['CUSTOM_DIRS']).toBe(true);
-  });
-
-  it('socket custom_dirs updates customDirs', () => {
-    socket.emit('custom_dirs', JSON.stringify({ download_dir: [''] }));
-    expect(service.customDirs['download_dir']).toEqual(['']);
   });
 
   afterEach(() => {

@@ -8,7 +8,7 @@ import {
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { NgbActiveModal } from '@ng-bootstrap/ng-bootstrap';
-import { BrowseEntry, BrowsePayload, DownloadsService } from '../services/downloads.service';
+import { BrowseEntry, DownloadsService } from '../services/downloads.service';
 import { Checkable } from '../interfaces';
 import { formatDuration as formatSeconds } from '../pipes';
 import { SelectAllCheckboxComponent } from './master-checkbox.component';
@@ -19,7 +19,7 @@ type BrowseRow = BrowseEntry & Checkable;
 /**
  * Modal that lists the entries of a playlist or channel (a flat probe, no
  * downloading) and closes with the URLs the user ticked. The opener sets
- * `payload` on the component instance before the first change detection.
+ * `url` on the component instance before the first change detection.
  */
 @Component({
   selector: 'app-playlist-browser',
@@ -118,7 +118,7 @@ export class PlaylistBrowserComponent implements OnInit {
 
   // Set by the opener through NgbModalRef.componentInstance (which cannot
   // assign signal inputs).
-  payload!: BrowsePayload;
+  url!: string;
 
   loading = true;
   loaded = false;
@@ -132,7 +132,7 @@ export class PlaylistBrowserComponent implements OnInit {
 
   ngOnInit(): void {
     this.downloads
-      .browse(this.payload)
+      .browse(this.url)
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe((result) => {
         this.loading = false;

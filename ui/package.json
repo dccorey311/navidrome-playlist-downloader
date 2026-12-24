@@ -1,5 +1,5 @@
 {
-  "name": "metube",
+  "name": "playlist-downloader",
   "version": "0.0.0",
   "scripts": {
     "ng": "ng",
@@ -38,7 +38,6 @@
     "@fortawesome/free-regular-svg-icons": "^7.3.1",
     "@fortawesome/free-solid-svg-icons": "^7.3.1",
     "@ng-bootstrap/ng-bootstrap": "^21.0.0",
-    "@ng-select/ng-select": "^24.2.3",
     "@popperjs/core": "^2.11.8",
     "bootstrap": "^5.3.9",
     "ngx-cookie-service": "^22.2.0",

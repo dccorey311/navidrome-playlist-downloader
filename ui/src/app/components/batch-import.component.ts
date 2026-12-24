@@ -5,13 +5,11 @@ import { Subject, finalize, from, mergeMap, takeUntil, tap } from 'rxjs';
 import { Status } from '../interfaces';
 import {
   ADD_REQUEST_CONCURRENCY,
-  AddDownloadPayload,
   DownloadsService,
 } from '../services/downloads.service';
 
 /**
- * Modal that queues a pasted list of URLs, one /add per line, with the form's
- * current settings. The opener sets `buildPayload` on the component instance.
+ * Modal that queues a pasted list of URLs, one /add per line.
  *
  * Closing the modal does not stop an import that is running: as before, it
  * carries on in the background, and Cancel Import is what stops it.
@@ -72,9 +70,6 @@ export class BatchImportComponent {
   private downloads = inject(DownloadsService);
   private cdr = inject(ChangeDetectorRef);
 
-  // Set by the opener through NgbModalRef.componentInstance.
-  buildPayload!: (url: string) => AddDownloadPayload;
-
   text = '';
   status = '';
   count = 0;
@@ -102,7 +97,7 @@ export class BatchImportComponent {
       .pipe(
         mergeMap(
           (url) =>
-            this.downloads.add(this.buildPayload(url)).pipe(
+            this.downloads.add(url).pipe(
               // downloads.add() already catches HTTP errors and emits a single
               // Status value, so `tap` (not `finalize`) is the right place to
               // count: an in-flight request aborted by cancellation is not one.

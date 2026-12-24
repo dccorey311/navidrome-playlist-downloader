@@ -1,0 +1,114 @@
+:host
+  display: flex
+  flex-direction: column
+  min-height: 100vh
+
+main
+  flex-grow: 1
+
+.topbar
+  background: var(--bs-secondary-bg)
+  border-bottom: 1px solid var(--bs-border-color)
+
+.topbar-row
+  display: flex
+  flex-wrap: wrap
+  align-items: center
+  gap: 0.35rem 1.25rem
+  padding-top: 0.5rem
+  padding-bottom: 0.5rem
+
+.brand
+  display: flex
+  align-items: center
+  gap: 0.5rem
+  color: var(--bs-emphasis-color)
+  font-weight: 700
+  text-decoration: none
+  white-space: nowrap
+
+.tabs
+  display: flex
+  gap: 0.25rem
+
+  a
+    padding: 0.3rem 0.7rem
+    border-radius: 6px
+    color: var(--bs-secondary-color)
+    text-decoration: none
+    white-space: nowrap
+
+    &:hover
+      color: var(--bs-emphasis-color)
+
+    &.active
+      background: var(--bs-primary)
+      color: #fff
+
+.download-metrics
+  display: flex
+  flex-wrap: wrap
+  gap: 0.25rem 1rem
+
+  &:empty
+    display: none
+
+  .metric
+    display: flex
+    align-items: center
+    gap: 0.4rem
+    font-size: 0.9rem
+    color: var(--bs-secondary-color)
+    white-space: nowrap
+
+.account
+  display: flex
+  align-items: center
+  gap: 0.6rem
+  margin-left: auto
+  min-width: 0
+
+.username
+  max-width: 10rem
+  overflow: hidden
+  text-overflow: ellipsis
+  white-space: nowrap
+  color: var(--bs-secondary-color)
+
+.footer
+  display: flex
+  flex-wrap: wrap
+  justify-content: center
+  gap: 0.4rem 1.75rem
+  margin-top: 3rem
+  padding: 1rem
+  border-top: 1px solid var(--bs-border-color)
+  background: var(--bs-secondary-bg)
+  color: var(--bs-secondary-color)
+  font-size: 0.9rem
+
+// The name on its own line, then the account, the tabs across the full
+// width, and the counters.
+@media (max-width: 767.98px)
+  .brand
+    flex: 1 0 100%
+
+  .account
+    order: 1
+    flex: 1 0 100%
+    margin-left: 0
+
+    .username
+      margin-left: auto
+
+  .tabs
+    order: 2
+    flex: 1 0 100%
+
+    a
+      flex: 1 1 auto
+      text-align: center
+      padding-inline: 0.4rem
+
+  .download-metrics
+    order: 3

@@ -1,0 +1,161 @@
+<div class="container container-xl">
+  <form>
+    <div class="container add-url-box">
+      <!-- Main URL Input with Download Button -->
+      <div class="row mb-2">
+        <div class="col">
+          <ng-template #urlBarActions>
+            @if (addInProgress && cancelRequested) {
+              <button class="btn btn-warning btn-lg px-3" type="button" disabled>
+                <span class="spinner-border spinner-border-sm me-1" role="status"></span>
+                Canceling...
+              </button>
+            } @else if (addInProgress) {
+              <button class="btn btn-secondary btn-lg px-3 add-progress-btn" type="button" disabled>
+                <span class="spinner-border spinner-border-sm me-2" role="status"></span>
+                Adding...
+              </button>
+              <button class="btn btn-outline-danger btn-lg px-3 add-cancel-btn"
+                type="button"
+                (click)="cancelAdding()"
+                aria-label="Cancel adding URL"
+                title="Cancel adding URL">
+                <fa-icon [icon]="faTimesCircle" class="me-1" /> Cancel
+              </button>
+            } @else {
+              <!-- Download stays first in the DOM so Enter in the URL box submits it. -->
+              <div class="btn-group download-split" ngbDropdown placement="bottom-end" container="body">
+                <button class="btn btn-primary btn-lg px-4" type="submit"
+                  (click)="addDownload()"
+                  [disabled]="downloads.loading">
+                  Download
+                </button>
+                <button class="btn btn-primary btn-lg dropdown-toggle dropdown-toggle-split" type="button"
+                  ngbDropdownToggle
+                  [disabled]="downloads.loading">
+                  <span class="visually-hidden">More download actions</span>
+                </button>
+                <div ngbDropdownMenu>
+                  <button type="button" ngbDropdownItem
+                    (click)="browsePlaylist()"
+                    [disabled]="!addUrl || !addUrl.trim()">
+                    Browse&hellip;
+                  </button>
+                </div>
+              </div>
+            }
+          </ng-template>
+
+          <!-- The URL box takes input while the queue is still loading so a paste
+               right after the page opens is not lost; the buttons wait. -->
+          <!-- Narrow viewports: full-width field, then Bootstrap btn-group (no faux input-group strip) -->
+          <div class="vstack gap-2 d-md-none">
+            <input type="text" #urlInput
+              autocomplete="off"
+              spellcheck="false"
+              class="form-control form-control-lg"
+              placeholder="Enter video, channel, or playlist URL"
+              [(ngModel)]="addUrl"
+              [ngModelOptions]="{standalone: true}"
+              [disabled]="addInProgress">
+            <div class="btn-group w-100" role="group" aria-label="Download">
+              <ng-container [ngTemplateOutlet]="urlBarActions" />
+            </div>
+          </div>
+
+          <!-- md and up: standard input-group so Bootstrap handles fused borders -->
+          <div class="input-group input-group-lg shadow-sm d-none d-md-flex">
+            <input type="text" #urlInput
+              autocomplete="off"
+              spellcheck="false"
+              class="form-control form-control-lg"
+              placeholder="Enter video, channel, or playlist URL"
+              [(ngModel)]="addUrl"
+              [ngModelOptions]="{standalone: true}"
+              [disabled]="addInProgress">
+            <ng-container [ngTemplateOutlet]="urlBarActions" />
+          </div>
+        </div>
+      </div>
+
+      <p class="fixed-settings">MP3 · Best quality · Tags and cover art included</p>
+
+      <!-- Tools -->
+      <div class="row g-3">
+        <div class="col-md-4">
+          <div class="action-group-label help-title" ngbPopover="Upload a cookies.txt file from your browser to authenticate restricted or private downloads." triggers="click" autoClose="outside" container="body">Cookies</div>
+          <input type="file" id="cookie-upload" class="d-none" accept=".txt"
+            (change)="onCookieFileSelect($event)"
+            [disabled]="cookieUploadInProgress || addInProgress">
+          <div class="btn-group w-100" role="group">
+            <label class="btn mb-0"
+              [class]="hasCookies ? 'btn cookie-active-btn mb-0' : 'btn cookie-btn mb-0'"
+              [class.disabled]="cookieUploadInProgress || addInProgress"
+              for="cookie-upload">
+              @if (cookieUploadInProgress) {
+                <span class="spinner-border spinner-border-sm me-2" role="status"></span>
+              } @else {
+                <fa-icon [icon]="faUpload" class="me-2" />
+              }
+              {{ hasCookies ? 'Replace Cookies' : 'Upload Cookies' }}
+            </label>
+            @if (hasCookies) {
+              <button type="button" class="btn btn-outline-danger"
+                (click)="deleteCookies()"
+                [disabled]="cookieUploadInProgress || addInProgress"
+                ngbTooltip="Remove uploaded cookies">
+                <fa-icon [icon]="faTrashAlt" />
+              </button>
+            }
+          </div>
+          <div class="cookie-status" [class.active]="hasCookies">
+            @if (hasCookies) {
+              <fa-icon [icon]="faCheckCircle" class="me-1" />
+              Cookies active
+            } @else {
+              No cookies configured
+            }
+          </div>
+        </div>
+        <div class="col-md-8">
+          <div class="action-group-label">Bulk Actions</div>
+          <div class="row g-2">
+            <div class="col-12 col-sm-4">
+              <button type="button"
+                class="btn btn-secondary w-100"
+                (click)="openBatchImportModal()">
+                <fa-icon [icon]="faFileImport" class="me-2" />
+                Import URLs
+              </button>
+            </div>
+            <div class="col-12 col-sm-4">
+              <button type="button"
+                class="btn btn-secondary w-100"
+                (click)="exportBatchUrls('all')">
+                <fa-icon [icon]="faFileExport" class="me-2" />
+                Export URLs
+              </button>
+            </div>
+            <div class="col-12 col-sm-4">
+              <button type="button"
+                class="btn btn-secondary w-100"
+                (click)="copyBatchUrls('all')">
+                <fa-icon [icon]="faCopy" class="me-2" />
+                Copy URLs
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </form>
+
+  @if (downloads.loading) {
+    <div class="alert alert-info" role="alert">
+      Connecting to server...
+    </div>
+  }
+  <app-downloading-section />
+
+  <app-completed-section />
+</div>
