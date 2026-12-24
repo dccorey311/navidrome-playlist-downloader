@@ -7,6 +7,7 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
@@ -73,13 +74,15 @@ def make_settings(**overrides: Any) -> Settings:
 
 @asynccontextmanager
 async def serve(
-    settings: Settings, nav: FakeNavidrome, provider: Provider
+    settings: Settings, nav: FakeNavidrome, provider: Provider, queue: AsyncMock | None = None
 ) -> AsyncIterator[Http]:
     app = web.Application(middlewares=[login_guard])
+    queue = queue or AsyncMock()
     attach(
         app,
         Importer(
             settings=settings,
+            queue=queue,
             sessions=SessionStore(settings.session_ttl_minutes * 60),
             navidrome_transport=nav.transport,
             providers=lambda _source: provider,

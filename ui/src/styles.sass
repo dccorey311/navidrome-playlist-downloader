@@ -182,6 +182,21 @@
     > div:first-child:not(.sub)
       font-weight: 600
 
+  .video
+    grid-column: 2 / -1
+    display: flex
+    flex-wrap: wrap
+    align-items: center
+    gap: 0.4rem 0.75rem
+
+    &:empty
+      display: none
+
+  .choices
+    flex: 1 1 16rem
+    min-width: 0
+    overflow-wrap: anywhere
+
 .missing-list
   max-height: 24rem
   margin: 0

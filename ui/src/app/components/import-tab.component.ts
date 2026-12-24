@@ -9,7 +9,7 @@ import {
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
-import { finalize, switchMap } from 'rxjs';
+import { Subscription, finalize, last, switchMap, tap } from 'rxjs';
 import { copyText, saveFile } from '../clipboard';
 import { errorMessage } from '../error-message';
 import { formatDuration } from '../pipes';
@@ -20,7 +20,11 @@ import {
   ImportRow,
   MatchStatus,
   NavidromeApi,
+  JobProgress,
   PlaylistSummary,
+  Video,
+  VideoMatch,
+  VideoRef,
 } from '../services/navidrome-api.service';
 
 export type ImportPage = 'import' | 'review' | 'done';
@@ -28,7 +32,23 @@ export type ImportPage = 'import' | 'review' | 'done';
 interface ReviewRow extends ImportRow {
   choice: number;
   selected: boolean;
+  /** Sent to the download queue. Says nothing about being in the library. */
+  queued: boolean;
+  /** What a search found, which of its choices is picked, and whether to download it. */
+  video: VideoMatch | null;
+  videoChoice: number;
+  videoTicked: boolean;
 }
+
+const asReviewRow = (row: ImportRow): ReviewRow => ({
+  ...row,
+  choice: 0,
+  selected: row.status === 'matched',
+  queued: false,
+  video: null,
+  videoChoice: 0,
+  videoTicked: false,
+});
 
 const subtitle = (...parts: string[]) => parts.filter(Boolean).join(' · ');
 
@@ -87,6 +107,29 @@ export class ImportTabComponent {
   );
   readonly copyStatus = signal('');
 
+  /** The missing songs that can still be sent to the queue, or looked up first. */
+  readonly downloadable = computed(() =>
+    this.missing().filter((row) => !row.queued && !row.video && (this.searches() || this.ownVideo(row))),
+  );
+  /** Whether the songs have to be found on YouTube first. */
+  readonly searches = computed(() => this.job()?.source === 'spotify');
+  readonly searching = signal<JobProgress | null>(null);
+  readonly cancelling = signal(false);
+  readonly searched = computed(() => {
+    const found = this.rows().filter((row) => row.video);
+    const count = (status: MatchStatus) => found.filter((row) => row.video!.status === status).length;
+    return found.length
+      ? { found: count('matched'), unsure: count('uncertain'), notFound: count('missing') }
+      : null;
+  });
+  readonly picked = computed(() => this.rows().filter((row) => row.videoTicked && !row.queued));
+  readonly queuedCount = computed(() => this.rows().filter((row) => row.queued).length);
+  readonly checking = signal(false);
+  readonly downloadNote = signal('');
+  readonly downloadError = signal('');
+  /** A search or another check of the job on screen. */
+  private work = new Subscription();
+
   readonly name = signal('');
   readonly isPublic = signal(false);
   readonly onConflict = signal<'new' | 'append'>('new');
@@ -142,13 +185,10 @@ export class ImportTabComponent {
     this.api.importJob(id).subscribe({
       next: (job) => {
         this.url = '';
+        this.stopWork();
         this.job.set(job);
         this.rows.set(
-          (job.rows ?? []).map((row) => ({
-            ...row,
-            choice: 0,
-            selected: row.status === 'matched',
-          })),
+          (job.rows ?? []).map(asReviewRow),
         );
         this.filter.set('all');
         this.copyStatus.set('');
@@ -163,7 +203,17 @@ export class ImportTabComponent {
     });
   }
 
+  private stopWork() {
+    this.work.unsubscribe();
+    this.work = new Subscription();
+    this.searching.set(null);
+    this.checking.set(false);
+    this.downloadNote.set('');
+    this.downloadError.set('');
+  }
+
   startOver() {
+    this.stopWork();
     this.job.set(null);
     this.rows.set([]);
     location.hash = '#/import';
@@ -196,6 +246,166 @@ export class ImportTabComponent {
 
   selectAll(status: MatchStatus, selected: boolean) {
     this.change((row) => row.status === status, { selected });
+  }
+
+  // --- downloading what is missing ---
+
+  /** The video a row of a YouTube playlist came from. */
+  ownVideo(row: ReviewRow): string | null {
+    return this.searches() ? null : row.source.source_id;
+  }
+
+  videoLine(video: Video): string {
+    return subtitle(video.title, video.channel, formatDuration(video.duration_s));
+  }
+
+  /** YouTube: queue every missing song. Spotify: find them first, and download nothing yet. */
+  downloadMissing() {
+    if (this.searches()) {
+      this.findVideos(this.downloadable());
+    } else {
+      this.download(this.downloadable());
+    }
+  }
+
+  findVideos(rows: ReviewRow[]) {
+    const job = this.job();
+    if (!job || !rows.length || this.searching()) {
+      return;
+    }
+    this.downloadError.set('');
+    this.cancelling.set(false);
+    this.searching.set({ id: '', state: 'searching', total: rows.length, done: 0, error: null });
+    const sub = this.api
+      .startSearch(
+        job.id,
+        rows.map((row) => row.index),
+      )
+      .pipe(
+        switchMap(() => this.api.followSearch(job.id)),
+        tap((progress) => this.searching.set(progress)),
+        last(),
+        switchMap(() => this.api.search(job.id)),
+        finalize(() => this.searching.set(null)),
+      )
+      .subscribe({
+        next: (search) => {
+          const asked = new Set(rows.map((row) => row.index));
+          const results = new Map(search.results.map((result) => [result.index, result]));
+          this.rows.update((all) =>
+            all.map((row) => {
+              const video = results.get(row.index);
+              return video && asked.has(row.index)
+                ? { ...row, video, videoChoice: 0, videoTicked: video.status === 'matched' }
+                : row;
+            }),
+          );
+          this.downloadError.set(search.error ?? '');
+        },
+        error: (err) => this.downloadError.set(errorMessage(err)),
+      });
+    this.work.add(sub);
+  }
+
+  cancelSearch() {
+    this.cancelling.set(true);
+    this.api.cancelSearch(this.job()!.id).subscribe({
+      error: (err) => {
+        this.cancelling.set(false);
+        this.downloadError.set(errorMessage(err));
+      },
+    });
+  }
+
+  tickVideo(row: ReviewRow, videoTicked: boolean) {
+    this.change((other) => other.index === row.index, { videoTicked });
+  }
+
+  /** Picking a video means wanting it. */
+  chooseVideo(row: ReviewRow, videoChoice: number) {
+    this.change((other) => other.index === row.index, { videoChoice, videoTicked: true });
+  }
+
+  download(rows: ReviewRow[]) {
+    const job = this.job();
+    const songs: VideoRef[] = rows.flatMap((row) => {
+      const id = this.ownVideo(row) ?? row.video?.choices[row.videoChoice]?.id;
+      return id ? [{ index: row.index, video_id: id }] : [];
+    });
+    if (!job || !songs.length) {
+      return;
+    }
+    const sent = new Set(songs.map((song) => song.index));
+    const mark = (queued: boolean) => this.change((row) => sent.has(row.index), { queued });
+    // At once, so that a second press can't send them again.
+    mark(true);
+    this.downloadError.set('');
+    this.api.download(job.id, songs).subscribe({
+      next: ({ queued }) =>
+        this.downloadNote.set(
+          `${queued} ${queued === 1 ? 'song is' : 'songs are'} being added to the Download tab.`,
+        ),
+      error: (err) => {
+        mark(false);
+        this.downloadError.set(errorMessage(err));
+      },
+    });
+  }
+
+  /** Match again what had no certain match, keeping every choice made so far. */
+  checkAgain() {
+    const job = this.job();
+    if (!job || this.checking()) {
+      return;
+    }
+    this.checking.set(true);
+    this.downloadError.set('');
+    const sub = this.api
+      .checkAgain(job.id)
+      .pipe(
+        switchMap(() => this.api.followImport(job.id)),
+        last(),
+        switchMap(() => this.api.importJob(job.id)),
+        finalize(() => this.checking.set(false)),
+      )
+      .subscribe({
+        next: (checked) => {
+          const now = new Map((checked.rows ?? []).map((row) => [row.index, row]));
+          let added = 0;
+          this.rows.update((rows) =>
+            rows.map((row) => {
+              const next = this.keepChoices(row, now.get(row.index));
+              added += row.status !== 'matched' && next.status === 'matched' ? 1 : 0;
+              return next;
+            }),
+          );
+          this.downloadError.set(checked.error ?? '');
+          if (!checked.error) {
+            this.downloadNote.set(
+              added
+                ? `${added} more ${added === 1 ? 'song is' : 'songs are'} in the library now.`
+                : 'No new matches yet.',
+            );
+          }
+        },
+        error: (err) => this.downloadError.set(errorMessage(err)),
+      });
+    this.work.add(sub);
+  }
+
+  private keepChoices(row: ReviewRow, checked: ImportRow | undefined): ReviewRow {
+    if (!checked || row.status === 'matched') {
+      return row;
+    }
+    const chosen = row.candidates[row.choice]?.id;
+    const choice = checked.candidates.findIndex((candidate) => candidate.id === chosen);
+    const kept = row.selected && choice >= 0;
+    return {
+      ...row,
+      ...checked,
+      choice: kept || checked.status !== 'matched' ? Math.max(choice, 0) : 0,
+      selected: kept || checked.status === 'matched',
+    };
   }
 
   private change(which: (row: ReviewRow) => boolean, change: Partial<ReviewRow>) {

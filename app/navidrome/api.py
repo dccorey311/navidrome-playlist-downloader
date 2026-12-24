@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Annotated, Any
 
 from aiohttp import web
+from bg_tasks import create_task
 from pydantic import BaseModel, Field, StringConstraints
 
 from navidrome.config import Settings
-from navidrome.jobs import ImportJob, ImportRunner, JobState
+from navidrome.jobs import ImportJob, ImportRunner, Job, JobState, SearchJob
 from navidrome.security import (
     SESSION,
     ApiError,
@@ -31,6 +34,7 @@ from navidrome.subsonic import (
     SubsonicError,
     make_token,
 )
+from navidrome.video_search import watch_url
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +44,11 @@ PlaylistName = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
 ]
 SSE_KEEPALIVE_S = 15.0
+# Each takes yt-dlp a look at the video, so no more at once than Import URLs sends.
+QUEUE_CONCURRENCY = 4
+
+# Puts a video in the download queue, as the Download tab does.
+QueueVideo = Callable[[str], Awaitable[object]]
 
 
 @dataclass(slots=True)
@@ -49,6 +58,7 @@ class Services:
     limiter: LoginRateLimiter
     subsonic: SubsonicClient
     runner: ImportRunner
+    queue: QueueVideo
 
 
 SERVICES = web.AppKey("services", Services)
@@ -160,6 +170,13 @@ def _job(request: web.Request) -> ImportJob:
     return job
 
 
+def _finished_job(request: web.Request) -> ImportJob:
+    job = _job(request)
+    if job.state is not JobState.DONE:
+        raise ApiError(409, "The import hasn't finished yet.")
+    return job
+
+
 async def start_import(request: web.Request) -> web.Response:
     svc, session = request.app[SERVICES], request[SESSION]
     body = await _body(request, ImportBody)
@@ -173,7 +190,10 @@ async def get_import(request: web.Request) -> web.Response:
 
 
 async def import_events(request: web.Request) -> web.StreamResponse:
-    job = _job(request)
+    return await _events(request, _job(request))
+
+
+async def _events(request: web.Request, job: Job) -> web.StreamResponse:
     response = web.StreamResponse(
         headers={
             "Content-Type": "text/event-stream",
@@ -196,10 +216,8 @@ async def import_events(request: web.Request) -> web.StreamResponse:
 
 async def create_from_import(request: web.Request) -> web.Response:
     svc, session = request.app[SERVICES], request[SESSION]
-    job = _job(request)
+    job = _finished_job(request)
     body = await _body(request, CreateBody)
-    if job.state is not JobState.DONE:
-        raise ApiError(409, "The import hasn't finished yet.")
     if not set(body.song_ids) <= job.candidate_ids():
         raise ApiError(400, "Some selected songs aren't part of this import.")
     if len(body.song_ids) > svc.settings.max_playlist_tracks:
@@ -233,6 +251,92 @@ async def create_from_import(request: web.Request) -> web.Response:
             "url": _web_url(svc, playlist_id),
         }
     )
+
+
+async def check_again(request: web.Request) -> web.Response:
+    svc, session = request.app[SERVICES], request[SESSION]
+    job = _finished_job(request)
+    svc.runner.check_again(job, session.creds)
+    return web.json_response(job.progress())
+
+
+# --- downloading what is missing --------------------------------------------------------
+
+
+RowIndex = Annotated[int, Field(ge=0, le=100_000)]
+
+
+class SearchBody(BaseModel):
+    rows: list[RowIndex] = Field(min_length=1, max_length=5000)
+
+
+class VideoRef(BaseModel):
+    index: RowIndex
+    video_id: str
+
+
+class DownloadBody(BaseModel):
+    songs: list[VideoRef] = Field(min_length=1, max_length=5000)
+
+
+async def start_search(request: web.Request) -> web.Response:
+    """Look songs of a Spotify playlist up on YouTube. Downloads nothing."""
+    job = _finished_job(request)
+    body = await _body(request, SearchBody)
+    if job.search and not job.search.finished:
+        raise ApiError(409, "A search is already running.")
+    if max(body.rows) >= len(job.rows):
+        raise ApiError(400, "Some of these songs aren't part of this import.")
+    request.app[SERVICES].runner.search_videos(job, sorted(set(body.rows)))
+    return web.json_response(job.search_to_public())
+
+
+def _search(job: ImportJob) -> SearchJob:
+    if job.search is None:
+        raise ApiError(404, "There is no search for this import.")
+    return job.search
+
+
+async def get_search(request: web.Request) -> web.Response:
+    job = _job(request)
+    _search(job)
+    return web.json_response(job.search_to_public())
+
+
+async def search_events(request: web.Request) -> web.StreamResponse:
+    return await _events(request, _search(_job(request)))
+
+
+async def cancel_search(request: web.Request) -> web.Response:
+    _search(_job(request)).cancel()
+    return web.json_response({"ok": True})
+
+
+async def download_songs(request: web.Request) -> web.Response:
+    """Queue videos that belong to this import, and only those."""
+    job = _job(request)
+    body = await _body(request, DownloadBody)
+    if any(song.video_id not in job.video_ids(song.index) for song in body.songs):
+        raise ApiError(400, "Some of these videos aren't part of this import.")
+    # Not made to wait for: a long playlist takes minutes. A video that can't be
+    # queued is listed under Completed as failed.
+    urls = list(dict.fromkeys(watch_url(song.video_id) for song in body.songs))
+    create_task(_queue_all(request.app[SERVICES].queue, urls), name="queue-import")
+    log.info("Queuing %d songs of an import", len(urls))
+    return web.json_response({"queued": len(urls)})
+
+
+async def _queue_all(queue: QueueVideo, urls: list[str]) -> None:
+    semaphore = asyncio.Semaphore(QUEUE_CONCURRENCY)
+
+    async def one(url: str) -> None:
+        async with semaphore:
+            try:
+                await queue(url)
+            except Exception:
+                log.exception("Could not queue %s", url)
+
+    await asyncio.gather(*(one(url) for url in urls))
 
 
 async def _find_newest_by_name(svc: Services, creds: Credentials, name: str) -> str:
@@ -389,6 +493,12 @@ def add_routes(app: web.Application, prefix: str) -> None:
     get(prefix + "/import/{job_id}", get_import)
     get(prefix + "/import/{job_id}/events", import_events)
     post(prefix + "/import/{job_id}/create", create_from_import)
+    post(prefix + "/import/{job_id}/check-again", check_again)
+    post(prefix + "/import/{job_id}/search", start_search)
+    get(prefix + "/import/{job_id}/search", get_search)
+    get(prefix + "/import/{job_id}/search/events", search_events)
+    post(prefix + "/import/{job_id}/search/cancel", cancel_search)
+    post(prefix + "/import/{job_id}/download", download_songs)
 
     get(prefix + "/playlists", list_playlists)
     get(prefix + "/playlists/{playlist_id}", get_playlist)

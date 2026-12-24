@@ -26,7 +26,29 @@ UNAVAILABLE_TITLES = frozenset({"[private video]", "[deleted video]", "[unavaila
 MAX_FULL_EXTRACTIONS = 30
 FULL_EXTRACTION_CONCURRENCY = 4
 
+REFUSED_MSG = (
+    "YouTube is refusing requests from this server right now. "
+    "Try again later, or upload cookies in the Download tab."
+)
+# What yt-dlp reports when YouTube turns the server away, whatever the video.
+_REFUSAL_SIGNS = (
+    "http error 429",
+    "too many requests",
+    "not a bot",
+    "rate-limited",
+    "unusual traffic",
+)
+
 Extractor = Callable[[str, dict[str, Any]], dict[str, Any]]
+
+
+class YouTubeRefused(ProviderError):
+    """YouTube has stopped answering this server; asking for more makes it worse."""
+
+
+def is_refusal(message: str) -> bool:
+    message = message.lower()
+    return any(sign in message for sign in _REFUSAL_SIGNS)
 
 
 class _QuietLogger:
@@ -68,6 +90,8 @@ def ytdlp_extract(
         with closing_ydl(yt_dlp.YoutubeDL(options)) as ydl:
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.YoutubeDLError as exc:
+        if is_refusal(str(exc)):
+            raise YouTubeRefused(REFUSED_MSG) from exc
         raise ProviderError(
             "This YouTube playlist couldn't be read. It may be private, deleted or region-locked."
         ) from exc

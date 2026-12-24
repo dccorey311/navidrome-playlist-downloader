@@ -7,6 +7,8 @@ export interface SourceTrack {
   artists: string[];
   album: string;
   duration_ms: number | null;
+  /** The song's id where the playlist came from: a video id on YouTube. */
+  source_id: string | null;
 }
 
 export interface Candidate {
@@ -38,10 +40,34 @@ export interface JobProgress {
 
 export interface ImportJob extends JobProgress {
   playlist_name: string;
-  source: string;
+  source: 'spotify' | 'youtube' | '';
   warnings: string[];
   /** Only once the state is 'done'. */
   rows?: ImportRow[];
+}
+
+export interface Video {
+  id: string;
+  title: string;
+  channel: string;
+  duration_s: number | null;
+  score: number;
+  url: string;
+}
+
+/** What YouTube has for a song: a clear match, choices to look at, or nothing. */
+export interface VideoMatch {
+  status: MatchStatus;
+  choices: Video[];
+}
+
+export interface VideoSearch extends JobProgress {
+  results: (VideoMatch & { index: number })[];
+}
+
+export interface VideoRef {
+  index: number;
+  video_id: string;
 }
 
 export interface CreatedPlaylist {
@@ -98,6 +124,31 @@ export class NavidromeApi {
     body: { name: string; song_ids: string[]; public: boolean; append_to: string | null },
   ) {
     return this.http.post<CreatedPlaylist>(`api/import/${part(jobId)}/create`, body);
+  }
+
+  /** Match the songs without a certain match again; follow with followImport(). */
+  checkAgain(jobId: string) {
+    return this.http.post<ImportJob>(`api/import/${part(jobId)}/check-again`, {});
+  }
+
+  startSearch(jobId: string, rows: number[]) {
+    return this.http.post<VideoSearch>(`api/import/${part(jobId)}/search`, { rows });
+  }
+
+  search(jobId: string) {
+    return this.http.get<VideoSearch>(`api/import/${part(jobId)}/search`);
+  }
+
+  followSearch(jobId: string): Observable<JobProgress> {
+    return this.follow<JobProgress>(`api/import/${part(jobId)}/search`);
+  }
+
+  cancelSearch(jobId: string) {
+    return this.http.post(`api/import/${part(jobId)}/search/cancel`, {});
+  }
+
+  download(jobId: string, songs: VideoRef[]) {
+    return this.http.post<{ queued: number }>(`api/import/${part(jobId)}/download`, { songs });
   }
 
   playlists(): Observable<PlaylistSummary[]> {

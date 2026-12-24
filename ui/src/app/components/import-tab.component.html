@@ -66,6 +66,59 @@
         </div>
       </section>
 
+      <section class="panel">
+        <h2>Songs that aren't in your library</h2>
+        <div class="d-flex flex-wrap gap-2">
+          @if (missing().length) {
+            <button type="button" class="btn btn-primary" [disabled]="!downloadable().length || !!searching()" (click)="downloadMissing()">
+              Download missing ({{ downloadable().length }})
+            </button>
+          }
+          @if (searches() && searched()) {
+            <button type="button" class="btn btn-primary" [disabled]="!picked().length" (click)="download(picked())">
+              Download selected ({{ picked().length }})
+            </button>
+          }
+          <button type="button" class="btn btn-secondary" [disabled]="checking()" (click)="checkAgain()">
+            @if (checking()) {
+              <span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>
+            }
+            Check again
+          </button>
+        </div>
+        @if (searches() && !searched() && !searching() && missing().length) {
+          <p class="sub mt-2 mb-0">Download missing first looks the songs up on YouTube. You choose what to download after that.</p>
+        }
+        @if (searching(); as search) {
+          <div class="d-flex flex-wrap align-items-center gap-3 mt-3" role="status">
+            <span>Searching YouTube… {{ search.done }} / {{ search.total }}</span>
+            <button type="button" class="btn btn-sm btn-outline-danger" [disabled]="cancelling()" (click)="cancelSearch()">Cancel</button>
+          </div>
+          <div class="progress mt-2" role="progressbar" [attr.aria-valuenow]="search.done" aria-valuemin="0" [attr.aria-valuemax]="search.total">
+            <div class="progress-bar" [style.width.%]="search.total ? (search.done / search.total) * 100 : 0"></div>
+          </div>
+        } @else if (searched(); as result) {
+          <p class="mt-3 mb-0">
+            On YouTube: {{ result.found }} found, {{ result.unsure }} unsure, {{ result.notFound }} not found.
+            @if (result.unsure) {
+              Pick the right video for the unsure ones, or leave them unticked.
+            }
+          </p>
+        }
+        @if (downloadNote()) {
+          <p class="mt-3 mb-0" role="status">{{ downloadNote() }}</p>
+        }
+        @if (queuedCount()) {
+          <p class="text-body-secondary mt-2 mb-0">
+            Downloaded songs show up here once they have been sorted into your library: press Check again then.
+            Pasting the same link later also works.
+          </p>
+        }
+        @if (downloadError()) {
+          <p class="text-danger mt-3 mb-0" role="alert">{{ downloadError() }}</p>
+        }
+      </section>
+
       <div class="tracks">
         @for (row of shownRows(); track row.index) {
           <div class="track {{ row.status }}">
@@ -103,6 +156,57 @@
             <span class="status {{ row.status }}">{{
               row.candidates[row.choice] ? percent(row.candidates[row.choice]) : 'missing'
             }}</span>
+            @if (row.status !== 'matched') {
+              <div class="video">
+                @if (row.queued) {
+                  <span class="sub">Sent to the Download tab</span>
+                } @else if (ownVideo(row)) {
+                  <button type="button" class="btn btn-sm btn-secondary" [attr.aria-label]="'Download ' + row.source.title" (click)="download([row])">Download</button>
+                } @else if (searches()) {
+                  @if (row.video; as video) {
+                    @if (video.choices.length) {
+                      <label class="fw-semibold">
+                        <input
+                          type="checkbox"
+                          class="form-check-input"
+                          [checked]="row.videoTicked"
+                          [attr.aria-label]="'Download ' + row.source.title"
+                          (change)="tickVideo(row, $any($event.target).checked)"
+                        />
+                        Download
+                      </label>
+                      <span class="status {{ video.status }}">{{ video.status === 'matched' ? 'found' : 'unsure' }}</span>
+                      <div class="choices">
+                        @for (choice of video.status === 'matched' ? video.choices.slice(0, 1) : video.choices; track choice.id; let i = $index) {
+                          <div>
+                            @if (video.status === 'matched') {
+                              <span class="sub">{{ videoLine(choice) }}</span>
+                            } @else {
+                              <label class="sub">
+                                <input
+                                  type="radio"
+                                  class="form-check-input"
+                                  [name]="'video-' + row.index"
+                                  [checked]="i === row.videoChoice"
+                                  (change)="chooseVideo(row, i)"
+                                />
+                                {{ videoLine(choice) }}
+                              </label>
+                            }
+                            <a class="small ms-1" [href]="choice.url" target="_blank" rel="noopener noreferrer" [attr.aria-label]="'Listen to ' + choice.title">Listen</a>
+                          </div>
+                        }
+                      </div>
+                      <button type="button" class="btn btn-sm btn-secondary" [attr.aria-label]="'Download ' + row.source.title + ' now'" (click)="download([row])">Download now</button>
+                    } @else {
+                      <span class="sub">Not found on YouTube</span>
+                    }
+                  } @else {
+                    <button type="button" class="btn btn-sm btn-secondary" [disabled]="!!searching()" [attr.aria-label]="'Find ' + row.source.title + ' to download'" (click)="findVideos([row])">Find to download</button>
+                  }
+                }
+              </div>
+            }
           </div>
         }
       </div>
@@ -131,7 +235,7 @@
           Make public
         </label>
         <div class="d-flex flex-wrap gap-2">
-          <button type="button" class="btn btn-primary" [disabled]="creating() || selected().length === 0" (click)="create()">Create playlist</button>
+          <button type="button" class="btn btn-primary" [disabled]="creating() || checking() || selected().length === 0" (click)="create()">Create playlist</button>
           <button type="button" class="btn btn-secondary" (click)="startOver()">Start over</button>
         </div>
         @if (createError()) {

@@ -8,6 +8,7 @@ import logging
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import httpx
 from aiohttp import web
@@ -18,7 +19,7 @@ from navidrome.config import Settings
 from navidrome.jobs import ImportRunner, ProviderFactory
 from navidrome.providers.base import Provider
 from navidrome.providers.spotify import SpotifyProvider
-from navidrome.providers.youtube import YouTubeProvider, ytdlp_extract
+from navidrome.providers.youtube import Extractor, YouTubeProvider, ytdlp_extract
 from navidrome.security import GATE, Gate, add_security_headers
 from navidrome.sessions import LoginRateLimiter, SessionStore
 from navidrome.subsonic import SubsonicClient
@@ -36,12 +37,14 @@ class Importer:
 
     settings: Settings
     sessions: SessionStore
+    queue: api.QueueVideo
     # The cookies file YouTube is read with, looked up per request: it can be
     # uploaded or deleted at any time.
     cookiefile: Callable[[], str | None] = lambda: None
     navidrome_transport: httpx.AsyncBaseTransport | None = None
     outbound_transport: httpx.AsyncBaseTransport | None = None
     providers: ProviderFactory | None = None
+    extract: Extractor | None = None  # yt-dlp
     subsonic_backoff_s: float = 0.4
     public_handlers: set[Handler] = field(default_factory=set)
 
@@ -61,6 +64,7 @@ class Importer:
                     settings.login_lockout_minutes * 60,
                 ),
                 subsonic=subsonic,
+                queue=self.queue,
                 runner=ImportRunner(
                     subsonic=subsonic,
                     http=out,
@@ -68,6 +72,7 @@ class Importer:
                     max_tracks=settings.max_playlist_tracks,
                     threshold=settings.match_auto_tick_threshold,
                     concurrency=settings.match_concurrency,
+                    extract=self.extract or self._ytdlp,
                 ),
             )
             purger = asyncio.create_task(_purge_loop(self.sessions))
@@ -79,11 +84,11 @@ class Importer:
                 with contextlib.suppress(asyncio.CancelledError):
                     await purger
 
-    def _default_providers(self, http: httpx.AsyncClient) -> ProviderFactory:
-        def extract(url: str, extra: dict) -> dict:
-            return ytdlp_extract(url, extra, cookiefile=self.cookiefile())
+    def _ytdlp(self, url: str, extra: dict[str, Any]) -> dict[str, Any]:
+        return ytdlp_extract(url, extra, cookiefile=self.cookiefile())
 
-        spotify, youtube = SpotifyProvider(http), YouTubeProvider(extract)
+    def _default_providers(self, http: httpx.AsyncClient) -> ProviderFactory:
+        spotify, youtube = SpotifyProvider(http), YouTubeProvider(self.extract or self._ytdlp)
 
         def factory(source: Source) -> Provider:
             return spotify if source is Source.SPOTIFY else youtube

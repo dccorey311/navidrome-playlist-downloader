@@ -469,6 +469,7 @@ navidrome_settings = get_settings()
 navidrome_importer = navidrome_server.Importer(
     settings=navidrome_settings,
     sessions=SessionStore(navidrome_settings.session_ttl_minutes * 60),
+    queue=lambda url: dqueue.add_music(url),
     cookiefile=lambda: config.YTDL_OPTIONS.get('cookiefile'),
 )
 

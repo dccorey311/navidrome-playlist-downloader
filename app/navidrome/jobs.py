@@ -1,4 +1,7 @@
-"""Import jobs: fetch a playlist, match every track with bounded concurrency, report progress."""
+"""Import jobs: fetch a playlist, match every track with bounded concurrency, report progress.
+
+A finished import can be matched again, and its songs looked up on YouTube.
+"""
 
 from __future__ import annotations
 
@@ -6,15 +9,16 @@ import asyncio
 import contextlib
 import logging
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
 import httpx
 
-from navidrome.matcher import MatchResult, match_track
+from navidrome.matcher import MatchResult, MatchStatus, match_track
 from navidrome.providers.base import Provider, ProviderError, SourcePlaylist, SourceTrack
+from navidrome.providers.youtube import Extractor, YouTubeRefused
 from navidrome.subsonic import (
     Credentials,
     NavidromeUnavailable,
@@ -30,13 +34,18 @@ from navidrome.urls import (
     parse_playlist_url,
     resolve_spotify_short_link,
 )
+from navidrome.video_search import VideoMatch, find_videos
 
 log = logging.getLogger(__name__)
+
+# Songs looked up on YouTube at the same time. Each one is several requests.
+VIDEO_SEARCH_CONCURRENCY = 3
 
 
 class JobState(StrEnum):
     FETCHING = "fetching"
     MATCHING = "matching"
+    SEARCHING = "searching"
     DONE = "done"
     ERROR = "error"
 
@@ -58,17 +67,15 @@ class Row:
         }
 
 
-@dataclass(slots=True)
-class ImportJob:
-    id: str
-    state: JobState = JobState.FETCHING
-    playlist_name: str = ""
-    source: str = ""
+@dataclass(slots=True, kw_only=True)
+class Job:
+    """Work in the background, with progress that a page can wait for."""
+
+    id: str = field(default_factory=lambda: secrets.token_urlsafe(12))
+    state: JobState
     total: int = 0
     done: int = 0
-    warnings: list[str] = field(default_factory=list)
     error: str | None = None
-    rows: list[Row] = field(default_factory=list)
     version: int = 0
     task: asyncio.Task[None] | None = None
     _changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -93,20 +100,65 @@ class ImportJob:
         if self.task and not self.task.done():
             self.task.cancel()
 
-    def candidate_ids(self) -> set[str]:
-        return {c.song.id for row in self.rows for c in row.result.candidates}
-
     def progress(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "state": self.state.value,
-            "playlist_name": self.playlist_name,
-            "source": self.source,
             "total": self.total,
             "done": self.done,
-            "warnings": self.warnings,
             "error": self.error,
             "version": self.version,
+        }
+
+
+@dataclass(slots=True, kw_only=True)
+class SearchJob(Job):
+    """Looking up some of an import's songs on YouTube. The results go to the import."""
+
+    state: JobState = JobState.SEARCHING
+
+    def cancel(self) -> None:
+        if not self.finished:
+            Job.cancel(self)
+            self.state = JobState.DONE
+            self.touch()
+
+
+@dataclass(slots=True, kw_only=True)
+class ImportJob(Job):
+    state: JobState = JobState.FETCHING
+    playlist_name: str = ""
+    source: str = ""
+    warnings: list[str] = field(default_factory=list)
+    rows: list[Row] = field(default_factory=list)
+    search: SearchJob | None = None
+    # What YouTube had for a row, by its index.
+    videos: dict[int, VideoMatch] = field(default_factory=dict)
+
+    def cancel(self) -> None:
+        Job.cancel(self)
+        if self.search:
+            self.search.cancel()
+
+    def candidate_ids(self) -> set[str]:
+        return {c.song.id for row in self.rows for c in row.result.candidates}
+
+    def video_ids(self, index: int) -> set[str]:
+        """The videos that may be downloaded for a row: its own, or those a search found."""
+        if index >= len(self.rows):
+            return set()
+        if self.source == Source.YOUTUBE:
+            own = self.rows[index].source.source_id
+            return {own} if own else set()
+        found = self.videos.get(index)
+        return {video.id for video in found.choices} if found else set()
+
+    def progress(self) -> dict[str, Any]:
+        return {
+            **Job.progress(self),
+            "playlist_name": self.playlist_name,
+            "source": self.source,
+            "warnings": self.warnings,
         }
 
     def to_public(self) -> dict[str, Any]:
@@ -114,6 +166,11 @@ class ImportJob:
         if self.state is JobState.DONE:
             data["rows"] = [r.to_public() for r in self.rows]
         return data
+
+    def search_to_public(self) -> dict[str, Any]:
+        assert self.search is not None
+        found = [{"index": i, **match.to_public()} for i, match in sorted(self.videos.items())]
+        return {**self.search.progress(), "results": found}
 
 
 ProviderFactory = Callable[[Source], Provider]
@@ -129,11 +186,23 @@ class ImportRunner:
     max_tracks: int
     threshold: float
     concurrency: int
+    extract: Extractor
 
     def start(self, url: str, creds: Credentials) -> ImportJob:
-        job = ImportJob(id=secrets.token_urlsafe(12))
+        job = ImportJob()
         job.task = asyncio.create_task(self._run(job, url, creds))
         return job
+
+    def check_again(self, job: ImportJob, creds: Credentials) -> None:
+        """Match the songs that had no certain match once more; matched rows stay as they are."""
+        job.state, job.error = JobState.MATCHING, None
+        job.task = asyncio.create_task(self._check_again(job, creds))
+
+    def search_videos(self, job: ImportJob, indexes: list[int]) -> SearchJob:
+        rows = [job.rows[i] for i in indexes]
+        job.search = SearchJob(total=len(rows))
+        job.search.task = asyncio.create_task(self._search_videos(job, job.search, rows))
+        return job.search
 
     async def resolve(self, url: str) -> PlaylistRef:
         if is_short_spotify(url):
@@ -142,30 +211,79 @@ class ImportRunner:
 
     async def _run(self, job: ImportJob, url: str, creds: Credentials) -> None:
         try:
-            ref = await self.resolve(url)
-            job.source = ref.source.value
+            with self._reported(job, failed=JobState.ERROR):
+                ref = await self.resolve(url)
+                job.source = ref.source.value
+                job.touch()
+                playlist = await self.providers(ref.source).fetch(ref, self.max_tracks)
+                log.info("Read a %s playlist: %d songs", ref.source.value, len(playlist.tracks))
+                self._apply_limit(job, playlist)
+                job.rows = await self._match_all(job, dict(enumerate(playlist.tracks)), creds)
+                job.state = JobState.DONE
+        finally:
             job.touch()
-            playlist = await self.providers(ref.source).fetch(ref, self.max_tracks)
-            log.info("Read a %s playlist: %d songs", ref.source.value, len(playlist.tracks))
-            self._apply_limit(job, playlist)
-            await self._match_all(job, playlist.tracks, creds)
-            job.state = JobState.DONE
+
+    async def _check_again(self, job: ImportJob, creds: Credentials) -> None:
+        open_rows = {
+            row.index: row.source
+            for row in job.rows
+            if row.result.status is not MatchStatus.MATCHED
+        }
+        job.total, job.done = len(open_rows), 0
+        job.touch()
+        try:
+            # The review stays usable when this fails, so the import remains "done".
+            with self._reported(job, failed=JobState.DONE):
+                for row in await self._match_all(job, open_rows, creds):
+                    job.rows[row.index] = row
+                job.state = JobState.DONE
+        finally:
+            job.touch()
+
+    async def _search_videos(self, job: ImportJob, search: SearchJob, rows: list[Row]) -> None:
+        semaphore = asyncio.Semaphore(VIDEO_SEARCH_CONCURRENCY)
+
+        async def one(row: Row) -> None:
+            async with semaphore:
+                job.videos[row.index] = await find_videos(row.source, self.extract, self.threshold)
+            search.done += 1
+            search.touch()
+
+        try:
+            # Leaving the group cancels the songs that are still waiting.
+            async with asyncio.TaskGroup() as group:
+                for row in rows:
+                    group.create_task(one(row))
+        except* YouTubeRefused as refused:
+            search.error = str(refused.exceptions[0])
+            log.warning("Stopped a search after %d of %d songs", search.done, search.total)
+        except* Exception:
+            log.exception("video search failed")
+            search.error = "Something went wrong during the search."
+        finally:
+            search.state = JobState.DONE
+            search.touch()
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _reported(job: ImportJob, *, failed: JobState) -> Iterator[None]:
+        """Turn whatever goes wrong into the job's error message and the *failed* state."""
+        try:
+            yield
         except (UrlError, ProviderError) as exc:
-            job.state, job.error = JobState.ERROR, str(exc)
+            job.state, job.error = failed, str(exc)
         except httpx.HTTPError:
-            job.state, job.error = JobState.ERROR, "The playlist site couldn't be reached."
+            job.state, job.error = failed, "The playlist site couldn't be reached."
         except NavidromeUnavailable:
-            job.state, job.error = JobState.ERROR, "Navidrome is unreachable right now."
+            job.state, job.error = failed, "Navidrome is unreachable right now."
         except SubsonicError as exc:
-            job.state, job.error = JobState.ERROR, f"Navidrome refused the search: {exc.message}"
+            job.state, job.error = failed, f"Navidrome refused the search: {exc.message}"
         except asyncio.CancelledError:
-            job.state, job.error = JobState.ERROR, "Import cancelled."
+            job.state, job.error = failed, "Import cancelled."
             raise
         except Exception:
             log.exception("import failed")
-            job.state, job.error = JobState.ERROR, "Something went wrong during the import."
-        finally:
-            job.touch()
+            job.state, job.error = failed, "Something went wrong during the import."
 
     def _apply_limit(self, job: ImportJob, playlist: SourcePlaylist) -> None:
         job.playlist_name = playlist.name[:200]
@@ -183,8 +301,8 @@ class ImportRunner:
         job.touch()
 
     async def _match_all(
-        self, job: ImportJob, tracks: list[SourceTrack], creds: Credentials
-    ) -> None:
+        self, job: ImportJob, tracks: dict[int, SourceTrack], creds: Credentials
+    ) -> list[Row]:
         semaphore = asyncio.Semaphore(self.concurrency)
 
         async def search(query: str) -> list[Song]:
@@ -197,5 +315,4 @@ class ImportRunner:
             job.touch()
             return Row(index, track, result)
 
-        rows = await asyncio.gather(*(one(i, t) for i, t in enumerate(tracks)))
-        job.rows = sorted(rows, key=lambda r: r.index)
+        return await asyncio.gather(*(one(i, t) for i, t in tracks.items()))
