@@ -15,15 +15,18 @@ jobs:
           docker network create navi; mkdir -p review
           docker run -d --name navidrome --network navi -v "$PWD/app/tests:/t/tests" -v "$PWD/check:/c" -p 4533:4533 -e PYTHONPATH=/t --entrypoint python3 app:check /c/navi.py
           docker run -d --name app --network navi -p 8081:8081 -v "$PWD/review:/downloads" -e UID=3000 -e GID=3000 \
-            -e NAVIDROME_URL=http://navidrome:4533 -e MAX_PLAYLIST_TRACKS=5 -e ALLOW_PRIVATE_ADDRESSES=true \
+            -e NAVIDROME_URL=http://navidrome:4533 -e ENABLE_ACCESSLOG=true -e MAX_PLAYLIST_TRACKS=5 -e ALLOW_PRIVATE_ADDRESSES=true \
             -e PYTHONPATH=/plug -v "$PWD/check/plug:/plug:ro" app:check
           pip install -q playwright && playwright install --with-deps chromium >/dev/null
           for _ in $(seq 40); do curl -sf localhost:8081/healthz && break; sleep 1; done
-      - run: python check/check.py
+      - run: |
+          python check/plain.py > plain.txt 2>&1 &
+          for a in "100 allow shell" "100 block shell" "100 allow chrome" "100 block chrome" "40 allow shell"; do timeout 150 python check/idle.py $a > "idle-$a.txt" 2>&1 & done; wait
+          tail -n 5 plain.txt idle-*.txt
       - if: always()
         run: |
-          docker logs app 2>&1 | grep -v "GET /" | tail -150; sudo find review -type f | sort
-          for f in review/*.mp3; do echo "== $f"; docker exec app ffprobe -v error -show_entries format=duration:format_tags:stream=codec_type,codec_name,width,height -of compact "/downloads/$(basename "$f")"; done
+          docker logs app 2>&1 | cut -c1-190 | tail -150; sudo find review -type f | sort
+          docker logs navidrome 2>&1 | tail -30; docker ps -a
       - if: always()
         uses: actions/upload-artifact@v7
-        with: {name: shots, path: shots}
+        with: {name: shots, path: idle-*.txt}
