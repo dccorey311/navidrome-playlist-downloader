@@ -11,6 +11,7 @@ from navidrome.matcher import (
     rank_candidates,
     score_candidate,
 )
+from navidrome.normalize import normalize_title
 from navidrome.providers.base import SourceTrack
 from navidrome.subsonic import Song
 
@@ -94,6 +95,30 @@ CASES = [
         MatchStatus.MATCHED,
     ),
     ("cyrillic", src("Группа крови", "Кино"), song("Группа крови", "Кино"), MatchStatus.MATCHED),
+    (
+        "words written together",
+        src("SummerTime Blood", "Yung Lean", "Skrillex", "Bladee", "Ecco2k", ms=182_000),
+        song("Summer Time Blood", "Yung Lean feat. Ecco2K & Bladee", duration=182),
+        MatchStatus.MATCHED,
+    ),
+    (
+        "2 for to",
+        src("Be Nice 2 Me", "Bladee", ms=128_000),
+        song("Be Nice to Me", "Bladee", duration=128),
+        MatchStatus.MATCHED,
+    ),
+    (
+        "artist in Cyrillic in the library only",
+        src("Судно (Борис Рыжий)", "Molchat Doma", ms=141_000),
+        song("Судно (Борис Рыжий)", "Молчат Дома", duration=141),
+        MatchStatus.MATCHED,
+    ),
+    (
+        "same title, different artist in Cyrillic",
+        src("Судно", "Molchat Doma"),
+        song("Судно", "Кино"),
+        MatchStatus.MISSING,
+    ),
     (
         "same title different artist",
         src("Hello", "Adele"),
@@ -226,11 +251,11 @@ def test_build_queries_order_and_dedup() -> None:
 
 
 @pytest.mark.anyio
-async def test_match_track_stops_at_first_query_with_results() -> None:
+async def test_match_track_stops_at_first_query_with_a_match() -> None:
     queries: list[str] = []
     library = [song("Get Lucky", "Daft Punk", sid="1"), song("Lucky", "Britney Spears", sid="2")]
 
-    async def search(q: str) -> list[Song]:
+    async def search(q: str, count: int) -> list[Song]:
         queries.append(q)
         return [] if q.startswith("Daft") else library
 
@@ -243,9 +268,50 @@ async def test_match_track_stops_at_first_query_with_results() -> None:
 
 @pytest.mark.anyio
 async def test_match_track_missing_has_no_candidates() -> None:
-    async def search(q: str) -> list[Song]:
+    async def search(q: str, count: int) -> list[Song]:
         return []
 
     result = await match_track(src("Nothing", "Nobody"), search, THRESHOLD)
     assert result.status is MatchStatus.MISSING
     assert result.candidates == ()
+
+
+def navidrome_search(library: list[Song]):
+    """Like Navidrome: every word of the query must start a word of the song."""
+
+    async def search(query: str, count: int) -> list[Song]:
+        def has(s: Song, word: str) -> bool:
+            words = normalize_title(f"{s.title} {s.artist}".replace("(", "").replace(")", ""))
+            return any(w.startswith(word) for w in words.split())
+
+        wanted = query.lower().replace("(", "").replace(")", "").split()
+        return [s for s in library if all(has(s, word) for word in wanted)][:count]
+
+    return search
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("source", "wanted"),
+    [
+        (src("SummerTime Blood", "Yung Lean", "Skrillex", ms=182_000), "blood"),
+        (src("Be Nice 2 Me", "Bladee", ms=128_000), "nice"),
+        (src("Судно (Борис Рыжий)", "Molchat Doma", ms=141_000), "sudno"),
+        (src("Interlude 1", "Bladee", ms=128_000), None),
+        (src("Ghostinthewaves //", "Jessaudrey", ms=160_000), None),
+    ],
+)
+async def test_match_track_finds_other_spellings(source: SourceTrack, wanted: str | None) -> None:
+    library = [
+        song("Summer Time Blood", "Yung Lean feat. Ecco2K & Bladee", duration=182, sid="blood"),
+        song("Be Nice to Me", "Bladee", duration=128, sid="nice"),
+        song("Interlude 2", "Bladee", duration=128, sid="interlude"),
+        song("Судно (Борис Рыжий)", "Молчат Дома", duration=141, sid="sudno"),
+        song("Судно", "Кино", duration=141, sid="other"),
+    ]
+    result = await match_track(source, navidrome_search(library), THRESHOLD)
+    if wanted is None:
+        assert result.status is MatchStatus.MISSING
+    else:
+        assert result.status is MatchStatus.MATCHED
+        assert result.candidates[0].song.id == wanted

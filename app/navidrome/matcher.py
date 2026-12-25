@@ -19,6 +19,8 @@ from navidrome.normalize import (
     search_title,
     search_title_bare,
     split_artists,
+    title_key,
+    to_latin,
     version_flags,
 )
 from navidrome.providers.base import SourceTrack
@@ -26,6 +28,8 @@ from navidrome.subsonic import Song
 
 UNCERTAIN_FLOOR = 0.60
 TOP_N = 3
+SEARCH_COUNT = 20
+ARTIST_SEARCH_COUNT = 500
 
 W_TITLE = 0.60
 W_ARTIST = 0.30
@@ -58,10 +62,19 @@ class MatchResult:
 def _sim(a: str, b: str) -> float:
     if not a or not b:
         return 0.0
+    if a.isascii() != b.isascii():
+        a, b = to_latin(a), to_latin(b)
     return max(fuzz.ratio(a, b), fuzz.token_sort_ratio(a, b)) / 100.0
 
 
+def same_title(source: str, candidate: str) -> bool:
+    key = title_key(source)
+    return bool(key) and key == title_key(candidate)
+
+
 def title_similarity(source: str, candidate: str) -> float:
+    if same_title(source, candidate):
+        return 1.0
     full = _sim(normalize_title(source), normalize_title(candidate))
     bare = _sim(normalize_title_bare(source), normalize_title_bare(candidate))
     return max(full, bare)
@@ -163,18 +176,34 @@ def build_queries(source: SourceTrack) -> list[str]:
     return unique
 
 
-SearchFn = Callable[[str], Awaitable[list[Song]]]
+SearchFn = Callable[[str, int], Awaitable[list[Song]]]
 
 
 async def match_track(source: SourceTrack, search: SearchFn, threshold: float) -> MatchResult:
-    """Search Navidrome with each query until one returns songs, then rank them."""
+    """Search Navidrome with each query until a song matches, then rank what was found.
+
+    Navidrome only finds songs that contain every word, so "SummerTime" misses "Summer Time".
+    The last search therefore goes through the artist's songs, and keeps only those with the
+    same title: a merely similar one ("Interlude 2") would be a different song.
+    """
     songs: list[Song] = []
+    ranked: list[ScoredCandidate] = []
+    status = MatchStatus.MISSING
+
+    def rank(found: list[Song]) -> None:
+        nonlocal ranked, status
+        songs.extend(found)
+        ranked = rank_candidates(source, songs)
+        status = classify(ranked[0].score if ranked else None, threshold)
+
     for query in build_queries(source):
-        songs = await search(query)
-        if songs:
+        rank(await search(query, SEARCH_COUNT))
+        if status is MatchStatus.MATCHED:
             break
-    ranked = rank_candidates(source, songs)
-    status = classify(ranked[0].score if ranked else None, threshold)
+    else:
+        if source.artists and source.artists[0].strip():
+            by_artist = await search(source.artists[0].strip(), ARTIST_SEARCH_COUNT)
+            rank([song for song in by_artist if same_title(source.title, song.title)])
     if status is MatchStatus.MISSING:
         return MatchResult(status, ())
     return MatchResult(status, tuple(ranked[:TOP_N]))
