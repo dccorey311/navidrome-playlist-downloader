@@ -1,0 +1,215 @@
+// The palette, on top of Bootstrap's own variables, and the few pieces the
+// import and playlist pages share.
+
+:root
+  --app-radius: 10px
+  // Bootstrap sets its own accent per component, so buttons are set below.
+  --app-accent: #2f6fe4
+  --app-accent-hover: #255cc2
+  --app-ok: #17803f
+  --app-warn: #8a5a00
+  --app-bad: #c62f2f
+
+[data-bs-theme="light"]
+  color-scheme: light
+  --bs-body-bg: #f5f6fa
+  --bs-body-bg-rgb: 245, 246, 250
+  --bs-secondary-bg: #ffffff
+  --bs-secondary-bg-rgb: 255, 255, 255
+  --bs-tertiary-bg: #eceff5
+  --bs-tertiary-bg-rgb: 236, 239, 245
+  --bs-border-color: #d5dae4
+  --bs-primary: #2f6fe4
+  --bs-primary-rgb: 47, 111, 228
+  --bs-link-color: #2560cc
+  --bs-link-color-rgb: 37, 96, 204
+  --bs-link-hover-color: #1c4da8
+  --bs-link-hover-color-rgb: 28, 77, 168
+
+[data-bs-theme="dark"]
+  color-scheme: dark
+  --app-accent: #3f7cf0
+  --app-accent-hover: #4f8cff
+  --app-ok: #3ccf7a
+  --app-warn: #f2b84b
+  --app-bad: #ef5b5b
+  --bs-body-bg: #0f1115
+  --bs-body-bg-rgb: 15, 17, 21
+  --bs-body-color: #e6e8ee
+  --bs-body-color-rgb: 230, 232, 238
+  --bs-emphasis-color: #ffffff
+  --bs-secondary-color: #9aa1b1
+  --bs-secondary-color-rgb: 154, 161, 177
+  --bs-secondary-bg: #171a21
+  --bs-secondary-bg-rgb: 23, 26, 33
+  --bs-tertiary-bg: #1f232c
+  --bs-tertiary-bg-rgb: 31, 35, 44
+  --bs-border-color: #2a2f3a
+  --bs-primary: #4f8cff
+  --bs-primary-rgb: 79, 140, 255
+  --bs-success: #3ccf7a
+  --bs-success-rgb: 60, 207, 122
+  --bs-warning: #f2b84b
+  --bs-warning-rgb: 242, 184, 75
+  --bs-danger: #ef5b5b
+  --bs-danger-rgb: 239, 91, 91
+  --bs-link-color: #6c9eff
+  --bs-link-color-rgb: 108, 158, 255
+  --bs-link-hover-color: #8fb5ff
+  --bs-link-hover-color-rgb: 143, 181, 255
+
+.btn-primary
+  --bs-btn-bg: var(--app-accent)
+  --bs-btn-border-color: var(--app-accent)
+  --bs-btn-hover-bg: var(--app-accent-hover)
+  --bs-btn-hover-border-color: var(--app-accent-hover)
+  --bs-btn-active-bg: var(--app-accent-hover)
+  --bs-btn-active-border-color: var(--app-accent-hover)
+  --bs-btn-disabled-bg: var(--app-accent)
+  --bs-btn-disabled-border-color: var(--app-accent)
+
+.btn-secondary
+  --bs-btn-color: var(--bs-body-color)
+  --bs-btn-bg: var(--bs-tertiary-bg)
+  --bs-btn-border-color: var(--bs-border-color)
+  --bs-btn-hover-color: var(--bs-emphasis-color)
+  --bs-btn-hover-bg: var(--bs-border-color)
+  --bs-btn-hover-border-color: var(--bs-secondary-color)
+  --bs-btn-active-color: var(--bs-emphasis-color)
+  --bs-btn-active-bg: var(--bs-border-color)
+  --bs-btn-active-border-color: var(--bs-secondary-color)
+  --bs-btn-disabled-color: var(--bs-body-color)
+  --bs-btn-disabled-bg: var(--bs-tertiary-bg)
+  --bs-btn-disabled-border-color: var(--bs-border-color)
+
+.btn-outline-secondary
+  --bs-btn-color: var(--bs-body-color)
+  --bs-btn-border-color: var(--bs-border-color)
+  --bs-btn-hover-color: var(--bs-emphasis-color)
+  --bs-btn-hover-bg: var(--bs-tertiary-bg)
+  --bs-btn-hover-border-color: var(--bs-secondary-color)
+  --bs-btn-active-color: #fff
+  --bs-btn-active-bg: var(--app-accent)
+  --bs-btn-active-border-color: var(--app-accent)
+
+.progress
+  --bs-progress-bg: var(--bs-tertiary-bg)
+  --bs-progress-bar-bg: var(--app-accent)
+
+.dropdown-menu
+  --bs-dropdown-bg: var(--bs-secondary-bg)
+  --bs-dropdown-link-active-bg: var(--app-accent)
+
+.modal
+  --bs-modal-bg: var(--bs-secondary-bg)
+
+.list-group
+  --bs-list-group-bg: transparent
+
+.form-check-input:checked
+  background-color: var(--app-accent)
+  border-color: var(--app-accent)
+
+.panel
+  margin-bottom: 1rem
+  padding: 1.1rem 1.25rem
+  background: var(--bs-secondary-bg)
+  border: 1px solid var(--bs-border-color)
+  border-radius: var(--app-radius)
+
+  h1
+    font-size: 1.4rem
+    overflow-wrap: anywhere
+
+  h2
+    font-size: 1.15rem
+
+  .grow
+    flex: 1 1 14rem
+    width: auto
+
+.sub
+  color: var(--bs-secondary-color)
+  font-size: 0.88rem
+  overflow-wrap: anywhere
+
+.status
+  display: inline-block
+  padding: 0.1rem 0.6rem
+  border: 1px solid var(--bs-border-color)
+  border-radius: 999px
+  font-size: 0.85rem
+  white-space: nowrap
+
+  &.matched, &.found
+    border-color: var(--app-ok)
+    color: var(--app-ok)
+
+  &.uncertain, &.unsure
+    border-color: var(--app-warn)
+    color: var(--app-warn)
+
+  &.missing, &.failed
+    border-color: var(--app-bad)
+    color: var(--app-bad)
+
+.tracks
+  margin-bottom: 1rem
+
+.track
+  display: grid
+  grid-template-columns: auto 1fr 1.3fr auto
+  gap: 0.4rem 0.9rem
+  align-items: center
+  margin-bottom: 0.4rem
+  padding: 0.6rem 0.9rem
+  background: var(--bs-secondary-bg)
+  border: 1px solid var(--bs-border-color)
+  border-radius: var(--app-radius)
+
+  &.plain
+    grid-template-columns: auto 1fr auto
+
+  > .form-check-input
+    width: 1.15rem
+    height: 1.15rem
+    margin: 0
+
+  .song
+    min-width: 0
+    overflow-wrap: anywhere
+
+    > div:first-child:not(.sub)
+      font-weight: 600
+
+  .video
+    grid-column: 2 / -1
+    display: flex
+    flex-wrap: wrap
+    align-items: center
+    gap: 0.4rem 0.75rem
+
+    &:empty
+      display: none
+
+  .choices
+    flex: 1 1 16rem
+    min-width: 0
+    overflow-wrap: anywhere
+
+.missing-list
+  max-height: 24rem
+  margin: 0
+  overflow-y: auto
+  overflow-wrap: anywhere
+
+@media (max-width: 679.98px)
+  .track:not(.plain)
+    grid-template-columns: auto 1fr
+
+    > .match, > .status, > .actions
+      grid-column: 2
+      justify-self: start
+
+    > .match
+      width: 100%

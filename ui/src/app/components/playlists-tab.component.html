@@ -1,0 +1,76 @@
+<div class="container container-xl py-4">
+  @if (playlistId() === null) {
+    <section class="panel">
+      <h1>My playlists</h1>
+      @if (playlists(); as all) {
+        @if (all.length === 0) {
+          <p class="text-body-secondary mb-0">You don't have any playlists yet.</p>
+        }
+        <div class="list-group list-group-flush">
+          @for (playlist of all; track playlist.id) {
+            <a class="list-group-item list-group-item-action" [href]="link(playlist)">
+              <div class="text-break">{{ playlist.name }}</div>
+              <div class="sub">
+                {{ playlist.song_count }} tracks · {{ duration(playlist.duration_s) }}{{ playlist.public ? ' · public' : '' }}
+              </div>
+            </a>
+          }
+        </div>
+      } @else if (!error()) {
+        <p class="text-body-secondary mb-0">Loading…</p>
+      }
+      @if (error()) {
+        <p class="text-danger mb-0" role="alert">{{ error() }}</p>
+      }
+    </section>
+  } @else {
+    <section class="panel">
+      <p><a href="#/playlists">← My playlists</a></p>
+      @if (detail(); as playlist) {
+        <div class="d-flex flex-wrap gap-2 mb-2">
+          <input #name class="form-control grow" maxlength="200" aria-label="Playlist name" [value]="playlist.name" />
+          <button type="button" class="btn btn-secondary" (click)="rename(name.value)">Rename</button>
+        </div>
+        <p class="text-body-secondary">{{ playlist.tracks.length }} tracks · {{ totalDuration() }}</p>
+        <div class="d-flex flex-wrap gap-4 mb-3">
+          <label>
+            <input type="checkbox" class="form-check-input" [checked]="playlist.public" (change)="setPublic($any($event.target).checked)" />
+            Public
+          </label>
+          <a [href]="playlist.url" target="_blank" rel="noopener noreferrer">Open in Navidrome</a>
+        </div>
+        <div class="d-flex flex-wrap gap-2">
+          <button type="button" class="btn btn-secondary" [disabled]="reordered() || ticked().size === 0" (click)="removeTicked()">Remove selected</button>
+          <button type="button" class="btn btn-secondary" [disabled]="!reordered()" (click)="saveOrder()">Save order</button>
+          <button type="button" class="btn btn-outline-danger" (click)="delete()">Delete playlist</button>
+        </div>
+      } @else if (!error()) {
+        <p class="text-body-secondary mb-0">Loading…</p>
+      }
+      @if (error()) {
+        <p class="text-danger mt-3 mb-0" role="alert">{{ error() }}</p>
+      }
+    </section>
+    <div class="tracks">
+      @for (track of detail()?.tracks; track track.index; let i = $index, first = $first, last = $last) {
+        <div class="track plain">
+          <input
+            type="checkbox"
+            class="form-check-input"
+            [checked]="ticked().has(i)"
+            [attr.aria-label]="'Select ' + track.title"
+            (change)="tick(i, $any($event.target).checked)"
+          />
+          <div class="song">
+            <div>{{ track.title }}</div>
+            <div class="sub">{{ trackLine(track) }}</div>
+          </div>
+          <div class="btn-group">
+            <button type="button" class="btn btn-sm btn-secondary" aria-label="Move up" [disabled]="first" (click)="move(i, -1)">↑</button>
+            <button type="button" class="btn btn-sm btn-secondary" aria-label="Move down" [disabled]="last" (click)="move(i, 1)">↓</button>
+          </div>
+        </div>
+      }
+    </div>
+  }
+</div>
