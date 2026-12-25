@@ -94,6 +94,31 @@ def normalize_artist(artist: str) -> str:
     return _LEADING_THE.sub("", text)
 
 
+# For text that :func:`fold` has already lowercased and stripped of accents.
+_CYRILLIC = str.maketrans(
+    {
+        **dict(zip("абвгдезиклмнопрстуфыэіє", "abvgdeziklmnoprstufyeie", strict=True)),
+        **{"ж": "zh", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch"},  # noqa: RUF001
+        **{"ю": "yu", "я": "ya", "ъ": "", "ь": "", "ґ": "g"},
+    }
+)
+
+
+def to_latin(text: str) -> str:
+    """Folded Cyrillic text in Latin letters: "молчат дома" -> "molchat doma"."""
+    return text.translate(_CYRILLIC)
+
+
+_SPELLINGS = {"to": "2", "too": "2", "two": "2", "for": "4", "four": "4"}
+_SPELLINGS |= {"you": "u", "are": "r", "and": "n"}
+
+
+def title_key(title: str) -> str:
+    """Equal for titles that differ only in spacing, punctuation, script or "2" for "to"."""
+    words = to_latin(normalize_title(title)).split()
+    return "".join(_SPELLINGS.get(word, word) for word in words)
+
+
 _ARTIST_SPLIT = re.compile(
     r"\s*(?:,|;|/|\s&\s|\sand\s|\sx\s|\svs\.?\s|\sfeat\.?\s|\sft\.?\s|\sfeaturing\s|\swith\s)\s*",
     re.IGNORECASE,

@@ -305,8 +305,13 @@ class ImportRunner:
     ) -> list[Row]:
         semaphore = asyncio.Semaphore(self.concurrency)
 
-        async def search(query: str) -> list[Song]:
-            return await self.subsonic.search_songs(creds, query, count=20)
+        found: dict[tuple[str, int], list[Song]] = {}
+
+        async def search(query: str, count: int) -> list[Song]:
+            # Songs by one artist share a search.
+            if (query, count) not in found:
+                found[query, count] = await self.subsonic.search_songs(creds, query, count)
+            return found[query, count]
 
         async def one(index: int, track: SourceTrack) -> Row:
             async with semaphore:
