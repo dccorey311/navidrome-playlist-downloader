@@ -126,8 +126,8 @@ async def download(cfg, site, *ids, feed=None, clip=()):
             if dq.queue.empty() and dq.notifier.completed.await_count == len(ids):
                 break
             await asyncio.sleep(0.05)
-    else:
-        raise AssertionError("timed out")
+        else:
+            raise AssertionError("timed out")
     infos = [d.info for _, d in dq.done.items()]
     assert [i.msg for i in infos if i.status != "finished"] == []
     dq.close()
