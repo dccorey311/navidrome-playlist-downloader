@@ -4,7 +4,7 @@ A self-hosted web app for a music library in [Navidrome](https://www.navidrome.o
 logs in with their own Navidrome account.
 
 - **Download**: paste a video, channel or playlist link, and get MP3s in the best quality with
-  tags and cover art.
+  tags and cover art. A start and end time cut a single song.
 - **Import playlist**: paste a public Spotify or YouTube Music playlist. Its songs are matched
   against the library, you check the matches, and the playlist is created in your account.
   Songs the library lacks can be downloaded; for Spotify they are looked up on YouTube first

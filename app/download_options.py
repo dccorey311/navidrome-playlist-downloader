@@ -1,6 +1,7 @@
 """The options of one download request, as a single value.
 
-This app downloads music one way only, so nobody chooses any of them:
+This app downloads music one way only, so nobody chooses any of them, except
+where a song starts and ends (:meth:`DownloadOptions.clipped`):
 :meth:`DownloadOptions.fixed` is the single definition of how a song is
 downloaded. Everything that starts a download uses it: /add, /retry, the
 queued and pending items restored at startup, and the Import tab. The other
@@ -66,6 +67,10 @@ class DownloadOptions:
             auto_start=True,
             playlist_item_limit=playlist_item_limit,
         )
+
+    def clipped(self, start: Optional[float], end: Optional[float]) -> 'DownloadOptions':
+        """These options for only the part of a song between two times, in seconds."""
+        return self.replace(clip_start=start or None, clip_end=end)
 
     def apply_to(self, info) -> None:
         """Overwrite the options a stored download carries with these."""

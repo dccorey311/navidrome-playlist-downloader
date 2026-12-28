@@ -5,9 +5,10 @@ Navidrome playlist importer. One aiohttp server, one Angular page, one login.
 
 ## Rules
 
-- Every download is the same: MP3, best quality, tags and cover, whole song, directly in
-  `/downloads`, named `Artist - Song.mp3`. No request, saved option or environment variable
-  may change that (`app/download_options.py`, `app/naming.py`).
+- Every download is the same: MP3, best quality, tags and cover, directly in `/downloads`,
+  named `Artist - Song.mp3`. No request, saved option or environment variable may change that
+  (`app/download_options.py`, `app/naming.py`). The one choice is a start and end time for a
+  single song in the Download tab; a `clip` tag tells such a file from the whole song.
 - The app never moves, renames or sorts finished files, and a finished download never counts
   as "in the library". beets and Navidrome do that part.
 - Every route needs a login unless `app/navidrome/security.py` lists it as public, and every

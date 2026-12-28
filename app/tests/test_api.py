@@ -61,19 +61,49 @@ async def test_add_ok(mock_dqueue):
     resp = await main.add(_json_request({"url": " https://example.com/watch?v=1 "}))
     assert resp.status == 200
     assert json.loads(resp.text)["status"] == "ok"
-    mock_dqueue.add_music.assert_awaited_once_with("https://example.com/watch?v=1")
+    mock_dqueue.add_music.assert_awaited_once_with(
+        "https://example.com/watch?v=1", clip_start=None, clip_end=None)
 
 
 @pytest.mark.asyncio
 async def test_add_ignores_every_old_option(mock_dqueue):
-    """Including ones that used to be refused, such as a clip that ends before it starts."""
+    """Including ones that used to be refused."""
     resp = await main.add(_json_request({
         "url": "https://example.com/watch?v=1", "download_type": "video", "codec": 7, "format": "nope",
-        "quality": None, "folder": "x", "clip_start": 90, "clip_end": 66, "sponsorblock": "maybe",
+        "quality": None, "folder": "x", "sponsorblock": "maybe",
         "ytdl_options_presets": ["missing"], "ytdl_options_overrides": "not json", "auto_start": False,
     }))
     assert resp.status == 200
-    mock_dqueue.add_music.assert_awaited_once_with("https://example.com/watch?v=1")
+    mock_dqueue.add_music.assert_awaited_once_with(
+        "https://example.com/watch?v=1", clip_start=None, clip_end=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start, end, expected", [
+    ("1:30", "2:05.5", (90, 125.5)),
+    ("90", " 1:02:03 ", (90, 3723)),
+    (15, 20.5, (15, 20.5)),
+    ("1m30s", "1h2m3s", (90, 3723)),
+    ("", "3:20", (None, 200)),
+    ("0:15", None, (15, None)),
+    ("0", "", (0, None)),
+])
+async def test_add_reads_the_start_and_end_times(mock_dqueue, start, end, expected):
+    await main.add(_json_request({"url": "https://example.com/1", "clip_start": start, "clip_end": end}))
+    mock_dqueue.add_music.assert_awaited_once_with(
+        "https://example.com/1", clip_start=expected[0], clip_end=expected[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start, end", [
+    ("abc", ""), ("1:75", ""), ("-5", ""), ("", "nan"), ("1:2:3:4", ""), (True, ""), ("1:99:00", ""), ([1], ""),
+    ("s", ""), ("1:30", "1:30"), ("90", "66"), ("", "0"), ("9" * 400, ""),
+])
+async def test_add_refuses_times_that_make_no_sense(mock_dqueue, start, end):
+    with pytest.raises(web.HTTPBadRequest) as refused:
+        await main.add(_json_request({"url": "https://example.com/1", "clip_start": start, "clip_end": end}))
+    assert "time" in refused.value.text
+    mock_dqueue.add_music.assert_not_awaited()
 
 
 @pytest.mark.parametrize("url, expected", [

@@ -34,7 +34,7 @@ from feeds import (
     _entry_id, _pot_provider_urls, annotate_feed_entry, closing_ydl, extraction_guard,
     is_channel_extraction, unexpected_ytdl_error,
 )
-from naming import OUTPUT_TEMPLATE, AlreadyDownloaded, NameClaims, SongNamePreProcessor
+from naming import OUTPUT_TEMPLATE, AlreadyDownloaded, NameClaims, SongNamePreProcessor, clip_label
 from url_guard import validate_url, install_socket_guard, download_proxies
 import ffmpeg_guard  # noqa: F401 -- importing it puts ffmpeg's connections behind the guard
 from urllib.parse import urlsplit
@@ -1023,7 +1023,9 @@ class Download:
             # Last of the three: it picks the file name, and the two above look
             # at which fields the site itself supplied.
             ydl.add_post_processor(
-                SongNamePreProcessor(ydl, directory=self.download_dir, claims=self.claims),
+                SongNamePreProcessor(
+                    ydl, directory=self.download_dir, claims=self.claims,
+                    clip=clip_label(self.info.clip_start, self.info.clip_end)),
                 when='pre_process',
             )
         return ydl
@@ -1108,6 +1110,10 @@ class Download:
             ytdl_params['progress_hooks'] = [put_status]
             ytdl_params['postprocessor_hooks'] = [put_status_postprocessor]
             ytdl_params['logger'] = ytdl_logger
+
+            if self.info.clip_start is not None or self.info.clip_end is not None:
+                ytdl_params['download_ranges'] = yt_dlp.utils.download_range_func(
+                    None, [(self.info.clip_start or 0.0, self.info.clip_end or float('inf'))])
 
             ret = self._make_youtube_dl(ytdl_params).download([self.info.url])
             if ret == 0:
@@ -1563,7 +1569,7 @@ class DownloadQueue:
     async def __import_saved(self, info, auto_start):
         # Saved by an earlier version, it can carry any options. Whether it was
         # queued or pending is not one of them: auto_start says that.
-        self._fixed_options().apply_to(info)
+        self._fixed_options_of(info).apply_to(info)
         # A saved download can stop being addable across a restart. Dropping it
         # would lose it without a trace, so keep it as a failed entry the user
         # can see and retry.
@@ -1799,6 +1805,11 @@ class DownloadQueue:
         return DownloadOptions.fixed(
             playlist_item_limit=self.config.DEFAULT_OPTION_PLAYLIST_ITEM_LIMIT)
 
+    def _fixed_options_of(self, info) -> DownloadOptions:
+        """The fixed settings for a stored download, which only keeps its start and end times."""
+        start, end = _media_duration(info.clip_start), _media_duration(info.clip_end)
+        return self._fixed_options().clipped(start, end)
+
     def __extract_info(self, url, logger=None):
         debug_logging = logging.getLogger().isEnabledFor(logging.DEBUG)
         user_opts = self._build_ytdl_options()
@@ -1900,6 +1911,8 @@ class DownloadQueue:
             if etype == 'playlist' and is_channel_extraction(entry):
                 etype = 'channel'
             log.debug(f'Processing as a {etype}')
+            if options.clip_start is not None or options.clip_end is not None:
+                return {'status': 'error', 'msg': 'Start and end times only work for a single song, not for a playlist or channel.'}
             entries = entry['entries']
             # Convert generator to list if needed (for len() and slicing operations)
             if isinstance(entries, types.GeneratorType):
@@ -1945,6 +1958,10 @@ class DownloadQueue:
                 # fresh DownloadInfo built from possibly-different args.
                 title = entry.get('title') or key
                 return {'status': 'ok', 'msg': f'Already in queue: {title}'}
+            duration = _media_duration(entry.get('duration'))
+            if duration and options.clip_start is not None and options.clip_start >= duration:
+                length = yt_dlp.utils.formatSeconds(int(duration))
+                return {'status': 'error', 'msg': f'The start time is after the end of the song, which is {length} long.'}
             dl = DownloadInfo(
                 id=entry['id'],
                 title=entry.get('title') or entry['id'],
@@ -1981,9 +1998,9 @@ class DownloadQueue:
         await self.done.put(download)
         await self.notifier.completed(info)
 
-    async def add_music(self, url):
+    async def add_music(self, url, clip_start=None, clip_end=None):
         """Queue *url* with the fixed settings: what every route that adds songs calls."""
-        return await self.add(url, self._fixed_options())
+        return await self.add(url, self._fixed_options().clipped(clip_start, clip_end))
 
     async def add(self, url, options: DownloadOptions, *, already=None, _add_gen=None, retry_entry=None):
         if already is not None:
@@ -2055,9 +2072,9 @@ class DownloadQueue:
         if info.status != 'error':
             return {'status': 'error', 'msg': 'Only failed downloads can be retried.'}
 
-        # The stored options may be from before they were fixed (a video, a
-        # clip, another format), so none of them carry over.
-        return await self.add(info.url, self._fixed_options(), retry_entry=info.entry)
+        # The stored options may be from before they were fixed (a video, another
+        # format), so only the start and end times carry over.
+        return await self.add(info.url, self._fixed_options_of(info), retry_entry=info.entry)
 
     async def add_entry(self, entry, options: DownloadOptions):
         normalized_entry = copy.deepcopy(entry) if isinstance(entry, dict) else entry
