@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from yt_dlp.extractor.common import InfoExtractor
 
+from naming import NameClaims
 from ytdl import Download, DownloadQueue
 
 pytestmark = pytest.mark.skipif(
@@ -196,3 +198,18 @@ async def test_the_same_video_gives_one_file_at_once_and_later(cfg, site):
 async def test_playlists_and_channels_make_no_subfolder(cfg, site, feed):
     await download(cfg, site, "aaaaaaaaaaa", "ccccccccccc", feed=feed)
     assert songs(cfg) == ["Daft Punk - Get Lucky.mp3", "Daft Punk - One More Time.mp3"]
+
+
+async def test_a_killed_download_process_is_replaced(cfg, site, tmp_path):
+    choose, killed = NameClaims.choose, tmp_path / "killed"
+
+    def killed_once(self, *args):
+        name = choose(self, *args)
+        if not killed.exists():
+            killed.touch()
+            os.kill(os.getpid(), signal.SIGKILL)
+        return name
+
+    with patch.object(NameClaims, "choose", killed_once):
+        await download(cfg, site, "aaaaaaaaaaa")
+    assert killed.exists() and songs(cfg) == ["Daft Punk - One More Time.mp3"]

@@ -191,6 +191,20 @@ describe('ImportTabComponent', () => {
     expect(filters()).toContain('Not downloaded (3)');
   });
 
+  it('filters the songs YouTube was unsure about, until they are sent to the queue', () => {
+    search();
+    expect(filters().some((name) => name.startsWith('Unsure'))).toBe(false);
+    finishSearch();
+    press('Unsure on YouTube (1)');
+    expect(rows().map((row) => row.querySelector('.song div')!.textContent)).toEqual(['Four']);
+
+    rows()[0].querySelector<HTMLButtonElement>('[aria-label="Download Four now"]')!.click();
+    http.expectOne('api/import/job1/download').flush({ queued: 1 });
+    fixture.detectChanges();
+    expect(filters()).toContain('Unsure on YouTube (0)');
+    expect(rows()).toEqual([]);
+  });
+
   // --- one person at a time ---
 
   it('says who is using the importer, and lets nobody else start', () => {

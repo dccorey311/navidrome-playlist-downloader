@@ -43,7 +43,7 @@ import { ImportTurnService } from '../services/import-turn.service';
 import { ToastService } from '../services/toast.service';
 
 export type ImportPage = 'import' | 'review' | 'done';
-type Filter = MatchStatus | 'all' | 'open';
+type Filter = MatchStatus | 'all' | 'unsure' | 'open';
 
 interface ReviewRow extends ImportRow {
   choice: number;
@@ -68,6 +68,9 @@ const asReviewRow = (row: ImportRow): ReviewRow => ({
 
 /** Not certainly in the library, and not sent to the download queue either. */
 const isOpen = (row: ReviewRow) => row.status !== 'matched' && !row.queued;
+
+/** The YouTube search found something, but somebody has to say whether it's the song. */
+const isUnsure = (row: ReviewRow) => row.video?.status === 'uncertain' && !row.queued;
 
 const subtitle = (...parts: string[]) => parts.filter(Boolean).join(' · ');
 
@@ -116,25 +119,29 @@ export class ImportTabComponent {
   readonly job = signal<ImportJob | null>(null);
   readonly rows = signal<ReviewRow[]>([]);
   readonly filter = signal<Filter>('all');
-  readonly filters: { id: Filter; label: string }[] = [
+  readonly filters = computed<{ id: Filter; label: string }[]>(() => [
     { id: 'all', label: 'All' },
     { id: 'matched', label: 'Matched' },
     { id: 'uncertain', label: 'Uncertain' },
     { id: 'missing', label: 'Missing' },
+    ...(this.searched() ? [{ id: 'unsure' as const, label: 'Unsure on YouTube' }] : []),
     { id: 'open', label: 'Not downloaded' },
-  ];
+  ]);
   readonly shownRows = computed(() => {
     const filter = this.filter();
     if (filter === 'all') return this.rows();
-    return this.rows().filter(filter === 'open' ? isOpen : (row) => row.status === filter);
+    if (filter === 'open') return this.rows().filter(isOpen);
+    if (filter === 'unsure') return this.rows().filter(isUnsure);
+    return this.rows().filter((row) => row.status === filter);
   });
   readonly missing = computed(() => this.rows().filter((row) => row.status === 'missing'));
   readonly counts = computed(() => {
     const rows = this.rows();
-    const counts = { all: rows.length, matched: 0, uncertain: 0, missing: 0, open: 0 };
+    const counts = { all: rows.length, matched: 0, uncertain: 0, missing: 0, unsure: 0, open: 0 };
     rows.forEach((row) => {
       counts[row.status]++;
       counts.open += isOpen(row) ? 1 : 0;
+      counts.unsure += isUnsure(row) ? 1 : 0;
     });
     return counts;
   });

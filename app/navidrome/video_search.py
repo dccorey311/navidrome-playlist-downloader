@@ -1,4 +1,8 @@
-"""Finds a song on YouTube: search, look the first results up, score them like library songs."""
+"""Finds a song on YouTube and scores the results like library songs.
+
+A search is one quick request; looking a single video up takes several seconds. Most songs
+are therefore settled by what the search itself says, and videos are only looked up for the rest.
+"""
 
 from __future__ import annotations
 
@@ -8,22 +12,26 @@ from typing import Any
 from urllib.parse import quote_plus
 
 from navidrome.matcher import (
+    MIN_ARTIST,
     TOP_N,
     UNCERTAIN_FLOOR,
     MatchStatus,
     ScoredCandidate,
+    artist_similarity,
     build_queries,
     classify,
+    duration_similarity,
     rank_candidates,
 )
-from navidrome.normalize import version_flags
+from navidrome.normalize import clean_channel_name, version_flags
 from navidrome.providers.base import ProviderError, SourceTrack
 from navidrome.providers.youtube import Extractor, YouTubeRefused, entry_to_track
 from navidrome.subsonic import Song
 
 LOOKUPS = 3
+RESULTS = 10
 
-SEARCH_OPTIONS = {"extract_flat": True, "playlistend": LOOKUPS}
+SEARCH_OPTIONS = {"extract_flat": True, "playlistend": RESULTS}
 # Unlike when a playlist is read, a video that can't be played is of no use here.
 VIDEO_OPTIONS = {
     "noplaylist": True,
@@ -83,14 +91,26 @@ def _as_song(entry: dict[str, Any]) -> Song | None:
     )
 
 
+def _from_the_artist(track: SourceTrack, entry: dict[str, Any], song: Song) -> bool:
+    """Whether a search result is on the artist's own channel and exactly as long as the song.
+
+    Anybody can name a cover or a sped-up copy like the original.
+    """
+    channel = clean_channel_name(str(entry.get("channel") or entry.get("uploader") or ""))
+    owner = Song(id="", title="", artist=channel, artists=(), album="", duration_s=None)
+    same = duration_similarity(track.duration_ms, song.duration_s)
+    return (artist_similarity(track.artists, owner) or 0) >= MIN_ARTIST and (
+        same is None or same == 1
+    )
+
+
 async def find_videos(track: SourceTrack, extract: Extractor, threshold: float) -> VideoMatch:
-    """Look *track* up on YouTube Music, then on YouTube if that has nothing like it.
+    """Look *track* up on YouTube, then on YouTube Music if that has no clear match.
 
     A search or video that fails counts as not found; only :class:`YouTubeRefused` is raised.
     """
     query = build_queries(track)[0]
     entries: dict[str, dict[str, Any]] = {}
-    ranked: list[ScoredCandidate] = []
 
     async def get(url: str, options: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -100,29 +120,47 @@ async def find_videos(track: SourceTrack, extract: Extractor, threshold: float) 
         except ProviderError:
             return {}
 
-    for search_url in (
-        f"https://music.youtube.com/search?q={quote_plus(query)}#songs",
-        f"ytsearch5:{query}",
-    ):
-        found = (await get(search_url, SEARCH_OPTIONS)).get("entries") or []
-        ids = [str(e["id"]) for e in found if isinstance(e, dict) and e.get("id")]
-        for video_id in ids[:LOOKUPS]:
-            if video_id not in entries:
-                entries[video_id] = await get(watch_url(video_id), VIDEO_OPTIONS)
-        songs = [song for entry in entries.values() if (song := _as_song(entry))]
-        ranked = rank_candidates(track, songs)
+    async def search(url: str) -> list[dict[str, Any]]:
+        found = (await get(url, SEARCH_OPTIONS)).get("entries") or []
+        return [e for e in found if isinstance(e, dict) and e.get("id")]
+
+    def rank(found: list[dict[str, Any]]) -> list[ScoredCandidate]:
+        return rank_candidates(track, [song for entry in found if (song := _as_song(entry))])
+
+    results = {str(e["id"]): e for e in await search(f"ytsearch{RESULTS}:{query}")}
+    for best in rank(list(results.values())):
+        if best.score < threshold:
+            break
+        entry = results[best.song.id]
+        if _from_the_artist(track, entry, best.song):
+            return VideoMatch(MatchStatus.MATCHED, (_video(best, entry),))
+
+    # Results of YouTube Music have nothing but a title, so these have to be looked up.
+    music = await search(f"https://music.youtube.com/search?q={quote_plus(query)}#songs")
+    likely = [c.song.id for c in rank(list(results.values())) if c.score >= UNCERTAIN_FLOOR]
+    for ids in ([str(e["id"]) for e in music], likely):
+        for video_id in [i for i in dict.fromkeys(ids) if i not in entries][:LOOKUPS]:
+            entries[video_id] = await get(watch_url(video_id), VIDEO_OPTIONS)
+            ranked = rank([entries[video_id]])
+            if ranked and ranked[0].score >= threshold:
+                break
+        ranked = rank(list(entries.values()))
         if ranked and ranked[0].score >= UNCERTAIN_FLOOR:
             break
+    else:
+        ranked = []
 
     choices = tuple(
-        Video(
-            id=c.song.id,
-            title=str(entries[c.song.id].get("title") or c.song.title),
-            channel=str(entries[c.song.id].get("channel") or c.song.artist),
-            duration_s=c.song.duration_s,
-            score=c.score,
-        )
-        for c in ranked[:TOP_N]
-        if c.score >= UNCERTAIN_FLOOR
+        _video(c, entries[c.song.id]) for c in ranked[:TOP_N] if c.score >= UNCERTAIN_FLOOR
     )
     return VideoMatch(classify(choices[0].score if choices else None, threshold), choices)
+
+
+def _video(found: ScoredCandidate, entry: dict[str, Any]) -> Video:
+    return Video(
+        id=found.song.id,
+        title=str(entry.get("title") or found.song.title),
+        channel=str(entry.get("channel") or found.song.artist),
+        duration_s=found.song.duration_s,
+        score=found.score,
+    )

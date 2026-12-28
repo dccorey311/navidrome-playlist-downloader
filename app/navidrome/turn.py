@@ -9,7 +9,7 @@ from typing import Any
 from navidrome.security import ApiError
 from navidrome.sessions import Session
 
-IDLE_S = 10 * 60
+IDLE_S = 30 * 60
 
 
 def _same_person(a: Session, b: Session) -> bool:

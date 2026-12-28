@@ -97,6 +97,8 @@ async def test_the_page_itself_needs_no_session(visitor):
     for path in ("/", "/index.html"):
         reply = await visitor.get(path)
         assert reply.status == 200 and "<html>" in reply.text
+    # A browser that kept the page would go on showing the old app after an update.
+    assert (await visitor.get("/")).headers["Cache-Control"] == "no-cache"
     assert (await visitor.get("/healthz")).json() == {"status": "ok"}
     assert (await visitor.get("/docs")).status == 404
 

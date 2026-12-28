@@ -71,9 +71,13 @@ class FakeYouTube:
         query = parse_qs(urlsplit(url).query)
         if url.startswith("https://www.youtube.com/watch?v="):
             key, answer = query["v"][0], self.videos.get(query["v"][0], {})
-        elif url.startswith("ytsearch5:"):
-            key = url.removeprefix("ytsearch5:")
-            answer = {"entries": [{"id": i, "title": "?"} for i in self.plain.get(key, [])]}
+        elif url.startswith("ytsearch10:"):
+            key = url.removeprefix("ytsearch10:")
+            # What a real search says about each video, without looking it up.
+            answer = {"entries": [
+                {k: v for k, v in self.videos[i].items() if k in ("id", "title", "channel", "duration")}
+                for i in self.plain.get(key, [])
+            ]}
         else:
             assert url.startswith("https://music.youtube.com/search?q=") and url.endswith("#songs")
             key = query["q"][0]
@@ -106,6 +110,7 @@ async def test_a_clear_match_is_found(youtube):
         "score": 1.0, "url": "https://www.youtube.com/watch?v=good",
     }
     assert youtube.calls == [
+        "ytsearch10:Ana Ruiz Slow Weather",
         "https://music.youtube.com/search?q=Ana+Ruiz+Slow+Weather#songs",
         "https://www.youtube.com/watch?v=good",
     ]
@@ -113,14 +118,54 @@ async def test_a_clear_match_is_found(youtube):
 
 async def test_the_query_is_url_encoded(youtube):
     await find(youtube, SourceTrack("Rock & Röll #1", ["AC/DC"]))
-    assert "q=AC%2FDC+Rock+%26+R%C3%B6ll+%231#songs" in youtube.calls[0]
+    assert "q=AC%2FDC+Rock+%26+R%C3%B6ll+%231#songs" in youtube.calls[1]
+
+
+def looked_up(youtube: FakeYouTube) -> list[str]:
+    return [c.rsplit("=")[-1] for c in youtube.calls if "watch?v=" in c]
 
 
 async def test_only_the_first_three_results_are_looked_up(youtube):
-    youtube.add("Ana Ruiz Slow Weather", *(video(f"v{i}", "Slow Weather", "Ana Ruiz") for i in range(5)))
+    youtube.add(
+        "Ana Ruiz Slow Weather", *(video(f"v{i}", "Slow Weather (Live)", "Ana Ruiz") for i in range(5))
+    )
     match = await find(youtube)
-    assert [c.rsplit("=")[-1] for c in youtube.calls[1:]] == ["v0", "v1", "v2"]
+    assert looked_up(youtube) == ["v0", "v1", "v2"]
     assert len(match.choices) == 3
+
+
+async def test_nothing_more_is_looked_up_after_a_clear_match(youtube):
+    youtube.add("Ana Ruiz Slow Weather", *(video(f"v{i}", "Slow Weather", "Ana Ruiz") for i in range(3)))
+    assert (await find(youtube)).status is MatchStatus.MATCHED
+    assert looked_up(youtube) == ["v0"]
+
+
+async def test_the_artists_own_video_needs_one_request(youtube):
+    query = "Ana Ruiz Slow Weather"
+    youtube.add(
+        query,
+        video("copy", "Ana Ruiz - Slow Weather", "Lyrics Planet"),
+        video("own", "Ana Ruiz - Slow Weather (Official Audio)", "Ana Ruiz"),
+        plain=True,
+    )
+    match = await find(youtube)
+    assert match.status is MatchStatus.MATCHED and match.choices[0].id == "own"
+    assert youtube.calls == [f"ytsearch10:{query}"]
+
+
+@pytest.mark.parametrize(
+    "doubtful",
+    [
+        video("x", "Ana Ruiz - Slow Weather", "Lyrics Planet"),  # somebody else's upload
+        video("x", "Ana Ruiz - Slow Weather (Official Video)", "Ana Ruiz", 215),  # an intro
+        video("x", "Ana Ruiz - Slow Weather (Live)", "Ana Ruiz"),
+    ],
+)
+async def test_a_doubtful_search_result_is_looked_into(youtube, doubtful):
+    query = "Ana Ruiz Slow Weather"
+    youtube.add(query, doubtful, plain=True)
+    youtube.add(query, video("song", "Slow Weather", "Ana Ruiz"))
+    assert [c.id for c in (await find(youtube)).choices] == ["song"]
 
 
 @pytest.mark.parametrize(
@@ -163,7 +208,7 @@ async def test_plain_youtube_is_asked_when_youtube_music_has_nothing_like_it(you
         plain=True,
     )
     match = await find(youtube)
-    assert f"ytsearch5:{query}" in youtube.calls
+    assert f"ytsearch10:{query}" in youtube.calls
     assert [c.id for c in match.choices] == ["clip"]
     assert match.status is MatchStatus.MATCHED
 

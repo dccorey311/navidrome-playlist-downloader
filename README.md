@@ -9,7 +9,7 @@ logs in with their own Navidrome account.
   against the library, you check the matches, and the playlist is created in your account.
   Songs the library lacks can be downloaded; for Spotify they are looked up on YouTube first
   and you confirm what is downloaded. One person imports at a time, and the others see who; it is
-  the next one's turn when they press **Finish**, log out or do nothing for 10 minutes.
+  the next one's turn when they press **Finish**, log out or do nothing for 30 minutes.
 - **My playlists**: rename, reorder, share, trim or delete your Navidrome playlists.
 
 Files are saved as `Artist - Song.mp3` directly in `/downloads`. Sorting them into the library is

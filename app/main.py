@@ -891,6 +891,8 @@ async def connect(sid, environ):
 @routes.get(config.URL_PREFIX)
 async def index(request):
     response = web.FileResponse(os.path.join(config.BASE_DIR, 'ui/dist/metube/browser/index.html'))
+    # It names the scripts of one version, so a kept copy shows the old app after an update.
+    response.headers['Cache-Control'] = 'no-cache'
     if 'theme' not in request.cookies:
         response.set_cookie('theme', config.DEFAULT_THEME)
     return response
