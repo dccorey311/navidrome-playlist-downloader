@@ -214,7 +214,7 @@ async def test_another_recording_or_artist_is_not_offered(youtube, wrong):
     [
         video("x", "Ana Ruiz - Slow Weather", "Sunset Sounds", **UNTAGGED),
         video("x", "Ana Ruiz - Slow Weather (feat. Moss)", "Ana Ruiz", **UNTAGGED),  # not on it
-        video("x", "Slow Weather (Harbor Closing Ceremony)", "Ana Ruiz"),  # whatever that is
+        video("x", "Slow Weather (Harbor Remembrance Day)", "Ana Ruiz"),  # whatever that is
         video("x", "Slow Weather", "Ana Ruiz", 208),
     ],
 )

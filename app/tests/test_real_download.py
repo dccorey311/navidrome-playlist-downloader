@@ -92,7 +92,7 @@ def cfg(tmp_path):
     yield config
 
 
-async def download(cfg, site, *ids, feed=None):
+async def download(cfg, site, *ids, feed=None, clip=()):
     """Queue *ids* (as one playlist or channel, given *feed*) and wait for all of them."""
     make = Download._make_youtube_dl
 
@@ -119,9 +119,11 @@ async def download(cfg, site, *ids, feed=None):
             await dq.add_music(f"{site}/list")
         else:
             for n, i in enumerate(ids):
-                await dq.add_music(f"{site}/watch?v={i}" if n == ids.index(i) else f"{site}/watch?v={i}&n={i}")
+                await dq.add_music(f"{site}/watch?v={i}" if n == ids.index(i) else f"{site}/watch?v={i}&n={i}",
+                                   *clip)
         for _ in range(1200):
-            if dq.queue.empty():
+            # A download leaves the queue a moment before it is among the done.
+            if dq.queue.empty() and len(list(dq.done.items())) == len(ids):
                 break
             await asyncio.sleep(0.05)
     assert dq.queue.empty(), "timed out"
@@ -189,6 +191,28 @@ async def test_the_same_video_gives_one_file_at_once_and_later(cfg, site):
     again = await download(cfg, site, "aaaaaaaaaaa")
     assert songs(cfg) == ["Daft Punk - One More Time.mp3"]
     assert again[-1].filename == "Daft Punk - One More Time.mp3" and again[-1].size
+
+
+async def test_a_part_of_a_song_and_the_whole_song_leave_each_other_alone(cfg, site):
+    part, = await download(cfg, site, "aaaaaaaaaaa", clip=(1, 3))
+    assert songs(cfg) == [part.filename] == ["Daft Punk - One More Time.mp3"]
+    duration, tags, streams = probe(cfg, part.filename)
+    assert abs(duration - 2) < 0.3 and abs(part.duration - 2) < 0.3
+    assert (tags["artist"], tags["title"], tags["clip"]) == ("Daft Punk", "One More Time", "1-3")
+    assert streams["audio"]["codec_name"] == "mp3" and "video" in streams
+
+    whole, = await download(cfg, site, "aaaaaaaaaaa")
+    assert whole.filename == "Daft Punk - One More Time [aaaaaaaaaaa].mp3"
+    assert abs(probe(cfg, whole.filename)[0] - SECONDS) < 0.3
+    assert abs(probe(cfg, part.filename)[0] - 2) < 0.3
+
+    # Asking for either again makes no third file.
+    await download(cfg, site, "aaaaaaaaaaa", clip=(1, 3))
+    await download(cfg, site, "aaaaaaaaaaa")
+    assert len(songs(cfg)) == 2
+
+    rest, = await download(cfg, site, "aaaaaaaaaaa", clip=(2.5,))
+    assert len(songs(cfg)) == 3 and abs(probe(cfg, rest.filename)[0] - 1.5) < 0.3
 
 
 @pytest.mark.parametrize("feed", [

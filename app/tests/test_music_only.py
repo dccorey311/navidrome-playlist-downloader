@@ -54,9 +54,12 @@ async def run(cfg, extract, action):
     return dq, result
 
 
-def assert_fixed(download, cfg):
+def assert_fixed(download, cfg, clip=None):
+    """*clip*: the start and end times, the one thing that isn't fixed."""
     info = download.info
     expected = DownloadOptions.fixed().download_info_fields()
+    if clip:
+        expected |= {"clip_start": clip[0], "clip_end": clip[1]}
     assert {k: getattr(info, k) for k in expected} == expected
     assert (info.download_type, info.format, info.quality, info.audio_tags) == ("audio", "mp3", "best", "with_cover")
     params = yt_dlp_params(download)
@@ -66,7 +69,10 @@ def assert_fixed(download, cfg):
         "FFmpegExtractAudio", "FFmpegThumbnailsConvertor", "FFmpegMetadata", "EmbedThumbnail"]
     extract_audio = params["postprocessors"][0]
     assert (extract_audio["preferredcodec"], extract_audio["preferredquality"]) == ("mp3", 0)
-    assert "download_ranges" not in params
+    assert ("download_ranges" in params) == bool(clip)
+    if clip:
+        section, = params["download_ranges"]({}, None)
+        assert (section["start_time"], section["end_time"]) == (clip[0] or 0, clip[1] or float("inf"))
     assert params["outtmpl"] == {"default": OUTPUT_TEMPLATE}
     assert params["paths"]["home"] == cfg.DOWNLOAD_DIR
     return params
@@ -91,7 +97,7 @@ def yt_dlp_params(download):
 
 @pytest.mark.parametrize("body", [
     {"url": URL},
-    {"url": URL, "download_type": "video", "folder": "x", "clip_end": 66, "sponsorblock": True},
+    {"url": URL, "download_type": "video", "folder": "x", "sponsorblock": True},
 ])
 async def test_add_always_uses_the_fixed_settings(cfg, monkeypatch, body):
     async def action(dq):
@@ -133,21 +139,41 @@ def old_info(**changes):
     return info
 
 
-async def test_retry_of_an_old_video_or_clip_uses_the_fixed_settings(cfg):
+@pytest.mark.parametrize("clip", [(30.0, 66.0), (None, 66.0), (30.0, None)])
+async def test_a_part_of_a_song(cfg, clip):
+    dq, result = await run(cfg, lambda url: video(url, duration=200), lambda dq: dq.add_music(URL, *clip))
+    assert result == {"status": "ok"}
+    assert_fixed(dq.queue.get(URL), cfg, clip)
+
+
+async def test_start_and_end_times_are_for_one_song(cfg):
+    playlist = {"_type": "playlist", "id": "L", "title": "Mix", "entries": [video(), video(URL + "2")]}
+    dq, result = await run(cfg, lambda _url: playlist, lambda dq: dq.add_music("https://example.com/list", 30))
+    assert result["status"] == "error" and "single song" in result["msg"]
+    assert dq.queue.empty()
+
+
+async def test_a_start_after_the_end_of_the_song(cfg):
+    dq, result = await run(cfg, lambda url: video(url, duration=200), lambda dq: dq.add_music(URL, 200))
+    assert result["status"] == "error" and "3:20" in result["msg"]
+    assert dq.queue.empty()
+
+
+async def test_retry_of_an_old_video_only_keeps_its_times(cfg):
     async def action(dq):
         await dq.done.put(Download.record(old_info(status="error", msg="failed")))
         return await dq.retry(URL)
 
     dq, result = await run(cfg, video, action)
     assert result["status"] == "ok"
-    assert_fixed(dq.queue.get(URL), cfg)
+    assert_fixed(dq.queue.get(URL), cfg, (None, 66.0))
 
 
-async def test_restored_items_use_the_fixed_settings_and_keep_their_status(cfg):
+async def test_restored_items_use_the_fixed_settings_and_keep_their_status_and_times(cfg):
     before = DownloadQueue(cfg, AsyncMock())
     other = "https://example.com/watch?v=2"
     await before.queue.put(Download.record(old_info(status="queued")))
-    await before.pending.put(Download.record(old_info(url=other)))
+    await before.pending.put(Download.record(old_info(url=other, clip_end=None)))
 
     async def action(dq):
         await dq._DownloadQueue__import_queue()
@@ -158,7 +184,7 @@ async def test_restored_items_use_the_fixed_settings_and_keep_their_status(cfg):
     assert not dq.pending.exists(URL)
     assert dq.pending.get(other).info.status == "pending"
     assert not dq.queue.exists(other)
-    assert_fixed(dq.queue.get(URL), cfg)
+    assert_fixed(dq.queue.get(URL), cfg, (None, 66.0))
     assert_fixed(dq.pending.get(other), cfg)
 
 

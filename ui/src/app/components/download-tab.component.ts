@@ -58,6 +58,8 @@ export class DownloadTabComponent implements OnInit, OnDestroy {
   private modal = inject(NgbModal);
 
   addUrl = '';
+  clipStart = '';
+  clipEnd = '';
   addInProgress = false;
   cancelRequested = false;
   hasCookies = false;
@@ -96,7 +98,8 @@ export class DownloadTabComponent implements OnInit, OnDestroy {
     this.addInProgress = true;
     this.cancelRequested = false;
     this.addRequestSub?.unsubscribe();
-    this.addRequestSub = this.downloads.add(this.addUrl).subscribe((status: Status) => {
+    const clip = { start: this.clipStart, end: this.clipEnd };
+    this.addRequestSub = this.downloads.add(this.addUrl, clip).subscribe((status: Status) => {
       if (status.status === 'error' && !this.cancelRequested) {
         this.toasts.error(`Error adding URL: ${status.msg}`);
       } else if (status.status !== 'error') {
@@ -104,7 +107,8 @@ export class DownloadTabComponent implements OnInit, OnDestroy {
         if (status.msg) {
           this.toasts.info(status.msg);
         }
-        this.addUrl = '';
+        // The times too: they belong to this song, and would cut the next one.
+        this.addUrl = this.clipStart = this.clipEnd = '';
       }
       this.resetAddState();
     });

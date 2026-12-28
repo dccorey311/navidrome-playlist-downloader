@@ -40,6 +40,8 @@ FILE_EXTENSION = 'mp3'
 # The info-dict field the output template reads. Not a yt-dlp field, so nothing
 # an extractor returns can set it.
 NAME_FIELD = 'song_file_name'
+# The tag that tells which part of the video a file holds.
+CLIP_TAG = 'clip'
 # Fixed in code on purpose: no environment variable reaches it.
 OUTPUT_TEMPLATE = f'%({NAME_FIELD})s.%(ext)s'
 
@@ -172,6 +174,13 @@ def video_key(url: Any, video_id: Any = None) -> str:
     return url or f'id:{video_id}'
 
 
+def clip_label(start: Optional[float], end: Optional[float]) -> str:
+    """The part of a video a file holds, such as "30-90" or "30-"; "" for all of it."""
+    if not start and end is None:
+        return ''
+    return f'{start or 0:.10g}-{"" if end is None else format(end, ".10g")}'
+
+
 def source_key(path: str) -> Optional[str]:
     """The video an MP3 was made from, read from the source URL in its tags.
 
@@ -181,6 +190,7 @@ def source_key(path: str) -> Optional[str]:
         tags = ID3(path)
     except (MutagenError, OSError):
         return None
+    clip = next((str(frame.text[0]).strip() for frame in tags.getall(f'TXXX:{CLIP_TAG}') if frame.text), '')
     for frame in tags.values():
         # Only the fields yt-dlp writes the source URL to. A description can
         # link to any number of other videos.
@@ -191,8 +201,13 @@ def source_key(path: str) -> Optional[str]:
         for value in frame.text:
             value = str(value).strip()
             if re.fullmatch(r'https?://\S+', value):
-                return video_key(value)
+                return _clip_key(video_key(value), clip)
     return None
+
+
+def _clip_key(key: str, clip: str) -> str:
+    """A part of a song is not the song: either can be downloaded after the other."""
+    return f'{key} {clip}' if clip else key
 
 
 class AlreadyDownloaded(DownloadCancelled):
@@ -308,10 +323,11 @@ class NameClaims:
 class SongNamePreProcessor(PostProcessor):
     """Fills in missing artist/song tags and picks the file name, before yt-dlp uses either."""
 
-    def __init__(self, downloader=None, *, directory: str, claims: NameClaims):
+    def __init__(self, downloader=None, *, directory: str, claims: NameClaims, clip: str = ''):
         super().__init__(downloader)
         self._directory = directory
         self._claims = claims
+        self._clip = clip
 
     def run(self, info):
         name = song_name(info)
@@ -321,6 +337,9 @@ class SongNamePreProcessor(PostProcessor):
                 info['artists'] = [name.artist]
                 info['artist'] = name.artist
         url = info.get('webpage_url') or info.get('original_url') or info.get('url')
+        if self._clip:
+            info[f'meta_{CLIP_TAG}'] = self._clip  # yt-dlp writes these into the file
         info[NAME_FIELD] = self._claims.choose(
-            self._directory, file_stem(name), str(info.get('id') or ''), video_key(url, info.get('id')))
+            self._directory, file_stem(name), str(info.get('id') or ''),
+            _clip_key(video_key(url, info.get('id')), self._clip))
         return [], info

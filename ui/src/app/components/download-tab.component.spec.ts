@@ -99,8 +99,9 @@ class DownloadsServiceStub {
     return of({ status: 'ok', has_cookies: false });
   }
 
-  add(url: string) {
+  add(url: string, clip?: { start: string; end: string }) {
     void url;
+    void clip;
     return of({ status: 'ok' as const });
   }
 
@@ -198,6 +199,8 @@ describe('DownloadTabComponent', () => {
     const text = root.textContent!.replace(/\s+/g, ' ');
     const order = [
       'Browse…', // the menu next to Download
+      'Start time',
+      'End time',
       'MP3 · Best quality · Tags and cover art included',
       'Upload Cookies',
       'Import URLs',
@@ -223,10 +226,34 @@ describe('DownloadTabComponent', () => {
     app.addUrl = 'https://example.com/v';
     app.addDownload();
 
-    expect(add.mock.calls).toEqual([['https://example.com/v']]);
+    expect(add.mock.calls).toEqual([['https://example.com/v', { start: '', end: '' }]]);
     const names = read.mock.calls.map(([name]) => name);
     read.mockRestore();
     expect(names.filter((name) => name in saved)).toEqual([]);
+  });
+
+  it('sends the start and end times once, and keeps them when adding fails', async () => {
+    const fixture = TestBed.createComponent(DownloadTabComponent);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    const app = fixture.componentInstance;
+    const add = vi.spyOn(downloads, 'add');
+    const type = (id: string, value: string) => {
+      const input = (fixture.nativeElement as HTMLElement).querySelector<HTMLInputElement>(id)!;
+      input.value = value;
+      input.dispatchEvent(new Event('input'));
+    };
+    type('#clip-start', '0:15');
+    type('#clip-end', '3:20');
+    app.addUrl = 'https://example.com/v';
+
+    add.mockReturnValueOnce(of({ status: 'error', msg: 'no' }) as unknown as ReturnType<typeof downloads.add>);
+    app.addDownload();
+    expect([app.addUrl, app.clipStart, app.clipEnd]).toEqual(['https://example.com/v', '0:15', '3:20']);
+
+    app.addDownload();
+    expect(add).toHaveBeenLastCalledWith('https://example.com/v', { start: '0:15', end: '3:20' });
+    expect([app.addUrl, app.clipStart, app.clipEnd]).toEqual(['', '', '']);
   });
 
   it('focuses the URL box on load, before the queue has arrived, for a quick paste', async () => {

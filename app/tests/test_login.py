@@ -122,7 +122,7 @@ async def test_a_logged_in_user_can_add(user, monkeypatch):
     monkeypatch.setattr(main, "dqueue", queue)
     reply = await user.post("/add", json={"url": "https://x"}, headers=user.csrf)
     assert reply.status == 200
-    queue.add_music.assert_awaited_once_with("https://x")
+    queue.add_music.assert_awaited_once_with("https://x", clip_start=None, clip_end=None)
 
 
 async def test_login_over_plain_http(visitor):

@@ -477,8 +477,9 @@ navidrome_importer = navidrome_server.Importer(
 def _strip_timestamp(url: str) -> str:
     """*url* without YouTube's ``t=``, which says where to start playing.
 
-    A song is always downloaded whole. Only for YouTube hosts: ``t`` is a
-    generic parameter name that means something else on other sites.
+    Only the start and end fields cut a song: a shared link often has a ``t=``
+    nobody meant. Only for YouTube hosts: ``t`` is a generic parameter name that
+    means something else on other sites.
     """
     try:
         parsed = urlparse(url)
@@ -627,8 +628,41 @@ async def _read_json_request(request: web.Request) -> dict:
     return post
 
 
+# "90", "1:30", "1:02:03.5" or "1h2m3s"
+_CLIP_TIME = re.compile(
+    r'(?:(?:(?P<h>[0-9]{1,3}):)?(?P<m>[0-9]{1,3}):)?(?P<s>[0-9]{1,6}(?:\.[0-9]{1,3})?)'
+    r'|(?=.)(?:(?P<h2>[0-9]{1,3})h)?(?:(?P<m2>[0-9]{1,4})m)?(?:(?P<s2>[0-9]{1,6})s)?',
+    re.IGNORECASE)
+
+
+def _clip_time(post: dict, field: str) -> float | None:
+    """The start or end time of a request in seconds; None when it is left empty."""
+    value = post.get(field)
+    text = '' if value is None else str(value).strip()
+    if not text:
+        return None
+    match = None if isinstance(value, bool) else _CLIP_TIME.fullmatch(text)
+    hours, minutes, seconds = (
+        float(match[part] or match[f'{part}2'] or 0) if match else 0 for part in 'hms')
+    # In "1:75" one of the numbers is a typo.
+    if not match or (':' in text and (seconds >= 60 or (match['h'] and minutes >= 60))):
+        _refuse_clip('The start and end times must look like 1:30, or 90 for seconds.')
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def _refuse_clip(msg: str):
+    raise web.HTTPBadRequest(reason=msg, text=msg)
+
+
+def _clip_fields(post: dict) -> dict[str, float | None]:
+    start, end = _clip_time(post, 'clip_start'), _clip_time(post, 'clip_end')
+    if end is not None and end <= (start or 0):
+        _refuse_clip('The end time must be later than the start time.')
+    return {'clip_start': start, 'clip_end': end}
+
+
 def _url_field(post: dict) -> str:
-    """The URL of a request: the only thing about a download a client decides."""
+    """The URL of a request: what a client decides about a download, besides its times."""
     url = post.get('url')
     if not isinstance(url, str) or not url.strip():
         raise web.HTTPBadRequest(reason="missing 'url'")
@@ -638,10 +672,10 @@ def _url_field(post: dict) -> str:
 @routes.post(config.URL_PREFIX + 'add')
 async def add(request):
     log.info("Received request to add download")
-    # Any other field, such as the format or clip times an older client or a
-    # saved form still sends, is ignored rather than refused.
-    url = _url_field(await _read_json_request(request))
-    status = await dqueue.add_music(url)
+    # Any other field, such as the format an older client or a saved form still
+    # sends, is ignored rather than refused.
+    post = await _read_json_request(request)
+    status = await dqueue.add_music(_url_field(post), **_clip_fields(post))
     return web.Response(text=serializer.encode(status))
 
 

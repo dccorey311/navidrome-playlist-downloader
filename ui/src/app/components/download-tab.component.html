@@ -78,6 +78,29 @@
         </div>
       </div>
 
+      <!-- Only part of a song -->
+      <div class="row g-2 mb-2 clip-times">
+        <div class="col-6 col-md-4 col-lg-3">
+          <label class="action-group-label" for="clip-start">Start time</label>
+          <input type="text" class="form-control" id="clip-start" autocomplete="off"
+            placeholder="From the start"
+            aria-describedby="clip-help"
+            [(ngModel)]="clipStart"
+            [ngModelOptions]="{standalone: true}"
+            [disabled]="addInProgress">
+        </div>
+        <div class="col-6 col-md-4 col-lg-3">
+          <label class="action-group-label" for="clip-end">End time</label>
+          <input type="text" class="form-control" id="clip-end" autocomplete="off"
+            placeholder="To the end"
+            aria-describedby="clip-help"
+            [(ngModel)]="clipEnd"
+            [ngModelOptions]="{standalone: true}"
+            [disabled]="addInProgress">
+        </div>
+        <div class="col-12 form-text" id="clip-help">Optional, for a single song. For example 0:15 to 3:20.</div>
+      </div>
+
       <p class="fixed-settings">MP3 · Best quality · Tags and cover art included</p>
 
       <!-- Tools -->

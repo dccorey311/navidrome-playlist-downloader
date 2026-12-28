@@ -64,6 +64,13 @@ describe('DownloadsService', () => {
     req.flush({ status: 'ok' });
   });
 
+  it('add() sends the times that are filled in', () => {
+    service.add('https://example.com/v', { start: ' 0:15 ', end: '' }).subscribe();
+    const add = httpMock.expectOne('add');
+    expect(add.request.body).toEqual({ url: 'https://example.com/v', clip_start: '0:15' });
+    add.flush({ status: 'ok' });
+  });
+
   it('add() and browse() send the URL and nothing else', () => {
     localStorage.setItem('metube_clip_end', '1:06');
     const entries = [{ url: 'https://example.com/v1', title: 'One', duration: 61 }];

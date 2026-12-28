@@ -167,10 +167,13 @@ def clean_channel_name(channel: str) -> str:
 # What makes a video another recording than the song it is named after. Found in the words
 # that :func:`normalize_text` leaves, once the song's own title and artists are taken out.
 _RECORDINGS = {
-    "live": r"live|unplugged|(?:en|ao|al) vivo|en directo|in concert|concert|festival|glastonbury|"
+    "live": r"live|unplugged|(?:en|ao|al) vivo|en directo|concert|conciert[oa]|concerto|festival|"
+    r"performance|tour|on stage|tiny desk|glastonbury|coachella|lollapalooza|tomorrowland|"
+    r"woodstock|rock in rio|wembley|stadium|arena|(?:opening|closing) ceremony|"
+    r"(?:tonight|late|late late|today|ellen|graham norton) show|jools holland|"
     r"grammys?|vmas?|emas?|awards?|olympics?|halftime|super bowl|top of the pops|letterman|"
-    r"kimmel|snl|on (?:cbs|nbc|abc|bbc|mtv)|performs|performing|sessions?|soundcheck|"
-    r"rehearsals?|world tour",
+    r"kimmel|snl|on (?:cbs|nbc|abc|bbc|mtv)|performs|performing|performed (?:at|on)|"
+    r"sessions?|soundcheck|rehearsals?",
     "altered": r"(?:super )?slowed|slow(?:ed)? down|sp(?:ed|eed|eeded) ?up|reverb|nightcore|"
     r"daycore|chipmunk|pitched|[38]d audio|8d|4\d\d ?hz|bass ?boost(?:ed)?|(?:hard)?tekk?|"
     r"hardstyle|phonk|loop(?:ed)?|\d+ hours?|extended|tik ?tok",

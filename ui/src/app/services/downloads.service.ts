@@ -134,9 +134,12 @@ export class DownloadsService {
     return of({ status: 'error', msg });
   }
 
-  // The server decides everything else about a download.
-  public add(url: string) {
-    return this.http.post<Status>('add', { url }).pipe(catchError(this.handleHTTPError));
+  // The server decides everything else about a download. Empty times mean the whole song.
+  public add(url: string, clip?: { start: string; end: string }) {
+    const body: Record<string, string> = { url };
+    if (clip?.start.trim()) body['clip_start'] = clip.start.trim();
+    if (clip?.end.trim()) body['clip_end'] = clip.end.trim();
+    return this.http.post<Status>('add', body).pipe(catchError(this.handleHTTPError));
   }
 
   public browse(url: string): Observable<BrowseResult> {
