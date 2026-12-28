@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import os
+import queue
 import re
 import socket
 import tempfile
@@ -17,6 +18,7 @@ import time
 import yt_dlp
 
 import feeds
+import ytdl
 from download_options import DownloadOptions
 from ytdl import (
     Download,
@@ -1594,6 +1596,67 @@ async def test_a_worker_left_running_by_a_failed_start_is_stopped(dq_env):
 
     kill.assert_called_once()
     assert dq.done.get(url).info.status == "error"
+
+
+class _Processes:
+    """Stands in for multiprocessing: each download process reports, then ends with an exit code."""
+
+    def __init__(self, *runs):
+        self.runs = list(runs)
+        self.started = 0
+
+    def Manager(self):
+        return self
+
+    def Queue(self):
+        self.reports = queue.Queue()
+        return self.reports
+
+    def Process(self, target):
+        return self
+
+    def start(self):
+        self.started += 1
+        reports, self.exitcode = self.runs.pop(0)
+        for report in reports:
+            self.reports.put(report)
+
+    def join(self, timeout=None):
+        pass
+
+    def is_alive(self):
+        return False
+
+    def close(self):
+        pass
+
+
+_DONE = ([{"status": "finished"}], 0)
+_KILLED = ([{"status": "postprocessing"}], -9)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runs", "tries", "status", "message"),
+    [
+        ([_DONE], 1, "finished", ""),
+        ([_KILLED, _DONE], 2, "finished", ""),
+        ([_KILLED, _KILLED], 2, "error", "stopped unexpectedly"),
+        ([([], 1), ([], 1)], 2, "error", "exit code 1"),
+        # yt-dlp said what is wrong: trying again is for the user to decide.
+        ([([{"status": "error", "msg": "Private video"}], 0)], 1, "error", "Private video"),
+    ],
+)
+async def test_a_process_that_dies_silently_is_tried_once_more(dq_env, runs, tries, status, message):
+    dq = DownloadQueue(dq_env, AsyncMock())
+    download = _make_download(dq_env, status="queued")
+    await dq.queue.put(download)
+    processes = _Processes(*runs)
+    with patch.object(ytdl, "_MP_CTX", processes), patch.object(Download, "manager", None):
+        await dq._DownloadQueue__start_download(download)
+    info = dq.done.get(download.info.url).info
+    assert (processes.started, info.status) == (tries, status)
+    assert message in (info.msg or "")
 
 
 def test_completed_record_with_a_format_no_longer_offered_still_loads(dq_env):

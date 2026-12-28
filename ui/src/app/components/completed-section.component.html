@@ -76,6 +76,9 @@
                       @if (entry[1].error) {
                         <div class="mb-1"><strong>Error:</strong> {{entry[1].error}}</div>
                       }
+                      @if (!entry[1].msg && !entry[1].error) {
+                        <div class="mb-1">The download stopped without giving a reason. Try it again.</div>
+                      }
                       <div class="text-muted" style="word-break: break-all;"><strong>URL:</strong> {{entry[1].url}}</div>
                     </div>
                     <button type="button" class="btn btn-sm btn-outline-danger ms-2 flex-shrink-0"

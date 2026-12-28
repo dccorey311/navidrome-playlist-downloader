@@ -29,6 +29,7 @@ from navidrome.subsonic import Song
 UNCERTAIN_FLOOR = 0.60
 TOP_N = 3
 SEARCH_COUNT = 50
+MIN_ARTIST = 0.85  # from here on two names are the same artist
 
 W_TITLE = 0.60
 W_ARTIST = 0.30

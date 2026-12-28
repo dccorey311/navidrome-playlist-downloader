@@ -170,6 +170,17 @@ if sys.platform.startswith('linux'):
     # At the fork itself: multiprocessing opens connections of its own right after it.
     os.register_at_fork(after_in_child=_release_inherited_sockets)
 
+
+def _exit_reason(exitcode: Optional[int]) -> str:
+    """Why a process ended, in the words of its exit code: -9 is SIGKILL."""
+    if exitcode is not None and exitcode < 0:
+        try:
+            return signal.Signals(-exitcode).name
+        except ValueError:
+            return f'signal {-exitcode}'
+    return f'exit code {exitcode}'
+
+
 # Grace period between SIGINT (lets yt-dlp/ffmpeg finalize the partial file,
 # e.g. when cancelling a livestream) and SIGKILL escalation.
 _CANCEL_GRACE_SECONDS = 15
@@ -1120,6 +1131,30 @@ class Download:
             log.info(f"Download interrupted: {self.info.title}")
 
     async def start(self, notifier, executor=None):
+        """Run the download, and once more if its process dies without a word.
+
+        yt-dlp's own failures arrive as an 'error' status with a message. A
+        process that is killed or crashes sends nothing, which says nothing
+        about the song: the second try usually works.
+        """
+        for last_try in (False, True):
+            await self._run_process(notifier, executor)
+            if self.canceled or self.info.status in ('finished', 'error'):
+                return
+            reason = f'The download process stopped unexpectedly ({_exit_reason(self.proc.exitcode)})'
+            log.error(f"{reason} while '{self.info.status}': {self.info.title}")
+            if last_try:
+                self.info.msg = f'{reason}, twice. Try again, and see the server log if it keeps happening.'
+                return
+            # What the dead process left behind would block or corrupt the next.
+            self.proc.close()
+            self.proc = self.loop = self.notifier = self.status_task = self._executor = None
+            self.info.percent = self.info.speed = self.info.eta = None
+            self._remove_working_dir()
+            if self.claims is not None:
+                self.claims.release_all()
+
+    async def _run_process(self, notifier, executor):
         log.info(f"Preparing download for: {self.info.title}")
         if Download.manager is None:
             Download.manager = _MP_CTX.Manager()

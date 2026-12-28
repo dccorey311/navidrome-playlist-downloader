@@ -3,7 +3,7 @@
     <div class="alert alert-warning turn" role="status">
       <span>
         <fa-icon [icon]="faUser" class="me-2" /><b>{{ name }}</b> is using the importer.
-        It's free again when they finish, or after 10 minutes without activity.
+        It's free again when they finish, or after 30 minutes without activity.
         @if (job()) {
           Your review is kept until then.
         }
@@ -176,7 +176,7 @@
       <h2 class="metube-section-header">Songs</h2>
       <div class="px-2 py-3 border-bottom">
         <div class="filters" role="group" aria-label="Filter by status">
-          @for (choice of filters; track choice.id) {
+          @for (choice of filters(); track choice.id) {
             <button
               type="button"
               class="btn btn-sm btn-outline-secondary"
@@ -191,6 +191,9 @@
         <button type="button" class="btn btn-link text-decoration-none px-0" (click)="startOver()"><fa-icon [icon]="faTrashAlt" />&nbsp; Start over</button>
       </div>
       <div class="tracks">
+        <div class="track-head" aria-hidden="true">
+          <span></span><span>Song</span><span>In your library</span><span>Match</span>
+        </div>
         @for (row of shownRows(); track row.index) {
           <div class="track {{ row.status }}">
             <input

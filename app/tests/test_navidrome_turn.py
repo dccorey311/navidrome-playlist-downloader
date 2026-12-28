@@ -76,7 +76,7 @@ def test_the_second_person_waits_until_the_first_finishes(turn, sessions):
     assert turn.to_public(alice) == {"holder": "bob", "mine": False}
 
 
-def test_it_ends_after_ten_idle_minutes(turn, sessions, clock):
+def test_it_ends_after_the_idle_limit(turn, sessions, clock):
     alice, bob = sessions.create(creds("alice")), sessions.create(creds("bob"))
     turn.take(alice)
     clock.now += IDLE_S - 1

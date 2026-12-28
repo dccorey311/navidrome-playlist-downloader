@@ -1,6 +1,7 @@
 import { HttpClient, provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { SwUpdate } from '@angular/service-worker';
 import { Subject } from 'rxjs';
 import { App } from './app';
 import { MeTubeSocket } from './services/metube-socket.service';
@@ -29,6 +30,7 @@ describe('App', () => {
   let socket: SocketStub;
   let fixture: ComponentFixture<App>;
   let root: HTMLElement;
+  let versions: Subject<{ type: string }>;
 
   beforeEach(() => {
     location.hash = '';
@@ -39,12 +41,14 @@ describe('App', () => {
       value: () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }),
     });
     socket = new SocketStub();
+    versions = new Subject();
     TestBed.configureTestingModule({
       imports: [App],
       providers: [
         provideHttpClient(withInterceptors([sessionInterceptor])),
         provideHttpClientTesting(),
         { provide: MeTubeSocket, useValue: socket },
+        { provide: SwUpdate, useValue: { isEnabled: true, versionUpdates: versions } },
       ],
     });
     http = TestBed.inject(HttpTestingController);
@@ -69,6 +73,16 @@ describe('App', () => {
     input.value = value;
     input.dispatchEvent(new Event('input'));
   };
+
+  it('offers to reload once a new version is ready', () => {
+    versions.next({ type: 'VERSION_DETECTED' });
+    fixture.detectChanges();
+    expect(root.textContent).not.toContain('new version');
+    versions.next({ type: 'VERSION_READY' });
+    fixture.detectChanges();
+    expect(root.textContent).toContain("There's a new version of this app.");
+    expect(button('Reload')).toBeTruthy();
+  });
 
   it('is dark unless told otherwise', () => {
     expect(document.documentElement.getAttribute('data-bs-theme')).toBe('dark');

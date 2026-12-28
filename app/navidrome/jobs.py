@@ -40,7 +40,7 @@ from navidrome.video_search import VideoMatch, find_videos
 log = logging.getLogger(__name__)
 
 # Songs looked up on YouTube at the same time. Each one is several requests.
-VIDEO_SEARCH_CONCURRENCY = 3
+VIDEO_SEARCH_CONCURRENCY = 4
 
 
 class JobState(StrEnum):
