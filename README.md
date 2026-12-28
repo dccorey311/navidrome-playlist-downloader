@@ -8,7 +8,8 @@ logs in with their own Navidrome account.
 - **Import playlist**: paste a public Spotify or YouTube Music playlist. Its songs are matched
   against the library, you check the matches, and the playlist is created in your account.
   Songs the library lacks can be downloaded; for Spotify they are looked up on YouTube first
-  and you confirm what is downloaded. One person imports at a time, and the others see who; it is
+  and you confirm what is downloaded. Only the artist's own upload at the song's length counts as
+  found; live, sped-up, slowed and cover versions are left out. One person imports at a time, and the others see who; it is
   the next one's turn when they press **Finish**, log out or do nothing for 30 minutes.
 - **My playlists**: rename, reorder, share, trim or delete your Navidrome playlists.
 

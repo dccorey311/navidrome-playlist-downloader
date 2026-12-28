@@ -37,6 +37,13 @@ def video(vid: str, title: str, artist: str = "", duration: int = 200, **more: A
     }
 
 
+# What a real search says about each video, without looking it up.
+SEARCH_FIELDS = ("id", "title", "channel", "channel_is_verified", "duration")
+
+
+UNTAGGED: dict[str, Any] = {"track": "", "artists": []}  # YouTube only has the title
+
+
 class FakeYouTube:
     """Stands in for yt-dlp: search results by query, and the videos themselves."""
 
@@ -73,15 +80,16 @@ class FakeYouTube:
             key, answer = query["v"][0], self.videos.get(query["v"][0], {})
         elif url.startswith("ytsearch10:"):
             key = url.removeprefix("ytsearch10:")
-            # What a real search says about each video, without looking it up.
             answer = {"entries": [
-                {k: v for k, v in self.videos[i].items() if k in ("id", "title", "channel", "duration")}
+                {k: v for k, v in self.videos[i].items() if k in SEARCH_FIELDS}
                 for i in self.plain.get(key, [])
             ]}
         else:
             assert url.startswith("https://music.youtube.com/search?q=") and url.endswith("#songs")
             key = query["q"][0]
-            answer = {"entries": [{"id": i, "title": "?"} for i in self.music.get(key, [])]}
+            answer = {"entries": [
+                {"id": i, "title": self.videos[i]["title"]} for i in self.music.get(key, [])
+            ]}
         if key in self.fail:
             raise self.fail[key]
         return dict(answer)
@@ -127,7 +135,7 @@ def looked_up(youtube: FakeYouTube) -> list[str]:
 
 async def test_only_the_first_three_results_are_looked_up(youtube):
     youtube.add(
-        "Ana Ruiz Slow Weather", *(video(f"v{i}", "Slow Weather (Live)", "Ana Ruiz") for i in range(5))
+        "Ana Ruiz Slow Weather", *(video(f"v{i}", "Slow Weather", "Ana Ruiz", 210) for i in range(5))
     )
     match = await find(youtube)
     assert looked_up(youtube) == ["v0", "v1", "v2"]
@@ -145,7 +153,7 @@ async def test_the_artists_own_video_needs_one_request(youtube):
     youtube.add(
         query,
         video("copy", "Ana Ruiz - Slow Weather", "Lyrics Planet"),
-        video("own", "Ana Ruiz - Slow Weather (Official Audio)", "Ana Ruiz"),
+        video("own", "Ana Ruiz - Slow Weather (Official Audio)", "Ana Ruiz", channel_is_verified=True),
         plain=True,
     )
     match = await find(youtube)
@@ -158,7 +166,8 @@ async def test_the_artists_own_video_needs_one_request(youtube):
     [
         video("x", "Ana Ruiz - Slow Weather", "Lyrics Planet"),  # somebody else's upload
         video("x", "Ana Ruiz - Slow Weather (Official Video)", "Ana Ruiz", 215),  # an intro
-        video("x", "Ana Ruiz - Slow Weather (Live)", "Ana Ruiz"),
+        video("x", "Ana Ruiz - Slow Weather (Live)", "Ana Ruiz", channel_is_verified=True),
+        video("x", "Ana Ruiz - Slow Weather", "Ana Ruiz"),  # anybody can take that name
     ],
 )
 async def test_a_doubtful_search_result_is_looked_into(youtube, doubtful):
@@ -181,11 +190,114 @@ async def test_a_doubtful_search_result_is_looked_into(youtube, doubtful):
         video("x", "Slow Weather", "Tribute Kings"),
         video("x", "Slow Weather", "Karaoke Planet"),
         video("x", "Fast Weather Report", "Ana Ruiz"),
+        video("x", "Slow Weather (Super Slowed)", "Ana Ruiz"),
+        video("x", "Slow Weather (TEKK SPED UP)", "Ana Ruiz"),
+        video("x", "Slow Weather (Made Famous by Ana Ruiz)", "Ana Ruiz"),
+        video("x", "Slow Weather (GRAMMYs on CBS)", "Ana Ruiz"),
+        video("x", "Slow Weather | Glastonbury 2019", "Ana Ruiz"),
+        video("x", "Slow Weather ft. Kite (Ao Vivo)", "Ana Ruiz"),
+        video("x", "Slow Weather (Spanish Version)", "Ana Ruiz"),
+        video("x", "Slow Weather", "Ana Ruiz", 240),  # a music video with a story
+        video("x", "Slow Weather", "Ana Ruiz", 160),  # sped up without saying so
     ],
 )
-async def test_another_version_or_artist_is_never_a_clear_match(youtube, wrong):
-    youtube.add("Ana Ruiz Slow Weather", wrong)
-    assert (await find(youtube)).status is not MatchStatus.MATCHED
+async def test_another_recording_or_artist_is_not_offered(youtube, wrong):
+    query = "Ana Ruiz Slow Weather"
+    youtube.add(query, wrong)
+    youtube.add(query, wrong, plain=True)
+    match = await find(youtube)
+    assert match.status is MatchStatus.MISSING and match.choices == ()
+
+
+@pytest.mark.parametrize(
+    "unsure",
+    [
+        video("x", "Ana Ruiz - Slow Weather", "Sunset Sounds", **UNTAGGED),
+        video("x", "Ana Ruiz - Slow Weather (feat. Moss)", "Ana Ruiz", **UNTAGGED),  # not on it
+        video("x", "Slow Weather (Harbor Closing Ceremony)", "Ana Ruiz"),  # whatever that is
+        video("x", "Slow Weather", "Ana Ruiz", 208),
+    ],
+)
+async def test_what_may_be_the_song_needs_a_look(youtube, unsure):
+    youtube.add("Ana Ruiz Slow Weather", unsure, plain=True)
+    match = await find(youtube)
+    assert match.status is MatchStatus.UNCERTAIN and [c.id for c in match.choices] == ["x"]
+
+
+async def test_other_peoples_lyric_videos_are_the_last_resort(youtube):
+    query = "Ana Ruiz Slow Weather"
+    lyrics = video("lyrics", "Ana Ruiz - Slow Weather (Lyrics)", "99planet", **UNTAGGED)
+    plain = video("plain", "Ana Ruiz - Slow Weather", "Sunset Sounds", 203, **UNTAGGED)
+    youtube.add(query, lyrics, plain, plain=True)
+    assert [c.id for c in (await find(youtube)).choices] == ["plain"]
+
+    youtube.add(query, lyrics, plain=True)
+    match = await find(youtube)
+    assert match.status is MatchStatus.UNCERTAIN and [c.id for c in match.choices] == ["lyrics"]
+
+
+@pytest.mark.parametrize(
+    "good",
+    [
+        video("x", "Ana Ruiz - Slow Weather (Official Music Video)", "AnaRuizVEVO", 201, **UNTAGGED),
+        video("x", "Ana Ruiz - Slow Weather (Official Lyric Video)", "Ana Ruiz", **UNTAGGED),
+        video("x", "Ana Ruiz - Slow Weather ft. Kite", "Ana Ruiz", **UNTAGGED),
+        video("x", "Slow Weather (Remastered 2011)", "Ana Ruiz - Topic", **UNTAGGED),
+        # Delivered by the label, on a channel with another name.
+        video("x", "Slow Weather", "Kite Records", artists=["Ana Ruiz"],
+              description="Provided to YouTube by Harbor Music"),
+    ],
+)
+async def test_the_artists_uploads_are_found(youtube, good):
+    youtube.add("Ana Ruiz Slow Weather", good)
+    youtube.add("Ana Ruiz Slow Weather", good, plain=True)
+    match = await find(youtube)
+    assert match.status is MatchStatus.MATCHED and match.choices[0].id == "x"
+
+
+async def test_the_plain_song_beats_its_music_video(youtube):
+    youtube.add(
+        "Ana Ruiz Slow Weather",
+        video("clip", "Ana Ruiz - Slow Weather (Official Video)", "Ana Ruiz", channel_is_verified=True),
+        video("song", "Slow Weather", "Ana Ruiz", channel_is_verified=True),
+        plain=True,
+    )
+    assert [c.id for c in (await find(youtube)).choices] == ["song"]
+
+
+async def test_altered_songs_do_not_use_up_the_lookups(youtube):
+    query = "Ana Ruiz Slow Weather"
+    altered = [video(f"v{i}", "Slow Weather (Sped Up)", "Ana Ruiz") for i in range(5)]
+    youtube.add(query, *altered, video("song", "Slow Weather", "Ana Ruiz"))
+    assert (await find(youtube)).status is MatchStatus.MATCHED
+    assert looked_up(youtube) == ["song"]
+
+
+async def test_plain_youtube_is_asked_when_youtube_music_is_unsure(youtube):
+    query = "Ana Ruiz Slow Weather"
+    youtube.add(query, video("long", "Slow Weather", "Ana Ruiz", 210))
+    youtube.add(query, video("own", "Ana Ruiz - Slow Weather", "Ana Ruiz", **UNTAGGED), plain=True)
+    match = await find(youtube)
+    assert match.status is MatchStatus.MATCHED and match.choices[0].id == "own"
+
+
+@pytest.mark.parametrize(
+    ("wanted", "title", "status"),
+    [
+        ("Slow Weather - Live", "Slow Weather (Live)", MatchStatus.MATCHED),
+        ("Slow Weather - Live", "Slow Weather", MatchStatus.UNCERTAIN),
+        ("Slow Weather - Kite Remix", "Slow Weather (Kite Remix)", MatchStatus.MATCHED),
+        ("Slow Weather - Kite Remix", "Slow Weather (Kite Remix) (Live)", MatchStatus.MISSING),
+        ("Slow Weather (Ana's Version)", "Slow Weather (Ana's Version)", MatchStatus.MATCHED),
+        ("Live Forever", "Live Forever", MatchStatus.MATCHED),
+        ("Live Forever", "Live Forever (Live)", MatchStatus.MISSING),
+        ("Cover Me Up", "Cover Me Up", MatchStatus.MATCHED),
+    ],
+)
+async def test_the_version_that_the_playlist_names(youtube, wanted, title, status):
+    track = SourceTrack(wanted, ["Ana Ruiz"], None, 200_000)
+    youtube.add(f"Ana Ruiz {wanted}", video("x", title, "Ana Ruiz"), plain=True)
+    assert (await find(youtube, track)).status is status
 
 
 async def test_the_studio_version_beats_a_live_one(youtube):
@@ -354,7 +466,7 @@ async def test_one_video_that_cannot_be_queued_does_not_stop_the_rest(youtube):
 
 async def test_spotify_songs_are_searched_and_nothing_is_queued_before_asked(youtube):
     youtube.add("Nobody One", video("one", "One", "Nobody"))
-    youtube.add("Nobody Two", video("two", "Two (Live)", "Nobody"))
+    youtube.add("Nobody Two", video("two", "Two", "Nobody", 210))
     async with page(songs("One", "Two", "Three"), youtube) as p:
         await p.open(SPOTIFY)
         assert (await p.http.get(f"{p.path}/search")).status == 404

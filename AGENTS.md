@@ -20,6 +20,10 @@ Navidrome playlist importer. One aiohttp server, one Angular page, one login.
   takes the turn, and what a page asks for by itself must not keep it, or a session, alive.
 - Matching reads the library once per import and works in memory (`library.py`); no Navidrome
   request per song.
+- A YouTube search is `matched` only for the artist's own upload of the very recording, at the
+  song's length. Other people's uploads are `uncertain`; live, altered (sped up, slowed...),
+  cover and other versions are left out unless the playlist asks for them (`video_search.py`,
+  `recording_kinds` in `normalize.py`). The library matcher doesn't use these rules.
 - No new settings, database or external metadata lookups.
 - URLs go through `url_guard.py`; anything that becomes a path is untrusted.
 
