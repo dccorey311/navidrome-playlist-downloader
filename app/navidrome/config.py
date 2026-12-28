@@ -23,7 +23,6 @@ class Settings(BaseModel):
     login_max_failures: int = Field(default=5, ge=1)
     login_window_minutes: int = Field(default=10, ge=1)
     login_lockout_minutes: int = Field(default=15, ge=1)
-    match_concurrency: int = Field(default=5, ge=1, le=20)
 
     @field_validator("navidrome_url", "navidrome_public_url")
     @classmethod

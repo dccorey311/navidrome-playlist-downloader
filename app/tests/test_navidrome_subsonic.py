@@ -58,12 +58,25 @@ async def test_wrong_password(client: SubsonicClient) -> None:
 
 
 @pytest.mark.anyio
-async def test_search_maps_songs(client: SubsonicClient, nav: FakeNavidrome) -> None:
+async def test_all_songs_maps_songs(client: SubsonicClient, nav: FakeNavidrome) -> None:
+    assert await client.all_songs(creds()) == []
     nav.add_song("Get Lucky", "Daft Punk", "Random Access Memories", 248)
-    songs = await client.search_songs(creds(), "daft lucky")
+    nav.calls.clear()
+    songs = await client.all_songs(creds())
     assert [(s.title, s.artist, s.duration_s) for s in songs] == [("Get Lucky", "Daft Punk", 248)]
-    sent = dict(nav.calls[-1][1])
-    assert sent["songCount"] == "20" and sent["artistCount"] == "0" and sent["albumCount"] == "0"
+    sent = dict(nav.calls[0][1])
+    assert sent["query"] == '""' and sent["artistCount"] == "0" and sent["albumCount"] == "0"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("count", [499, 500, 501, 2500, 2750])
+@pytest.mark.parametrize("page_limit", [10_000, 100])
+async def test_all_songs_reads_every_page(
+    client: SubsonicClient, nav: FakeNavidrome, count: int, page_limit: int
+) -> None:
+    nav.page_limit = page_limit
+    ids = [nav.add_song(f"T{i}", "A") for i in range(count)]
+    assert [song.id for song in await client.all_songs(creds())] == ids
 
 
 @pytest.mark.anyio

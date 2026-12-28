@@ -19,6 +19,9 @@ log = logging.getLogger(__name__)
 
 API_VERSION = "1.16.1"
 CLIENT_NAME = "playlist-importer"
+# Reading the whole library: songs per request, and requests at the same time.
+PAGE_SIZE = 500
+PAGES_AT_ONCE = 4
 RETRY_STATUSES = frozenset({502, 503, 504})
 ERROR_WRONG_CREDENTIALS = 40
 ERROR_NOT_AUTHORIZED = 50
@@ -156,13 +159,30 @@ class SubsonicClient:
     async def ping(self, creds: Credentials) -> None:
         await self._call(creds, "ping")
 
-    async def search_songs(self, creds: Credentials, query: str, count: int = 20) -> list[Song]:
+    async def all_songs(self, creds: Credentials) -> list[Song]:
+        """Every song the user can see. An empty search lists them all, in a fixed order."""
+        songs = await self._songs(creds, 0, PAGE_SIZE)
+        # Should Navidrome ever send fewer than asked for, that is the size of a page.
+        size = len(songs)
+        offset = size
+        full = size > 0
+        while full:
+            offsets = [offset + i * size for i in range(PAGES_AT_ONCE if size == PAGE_SIZE else 1)]
+            pages = await asyncio.gather(*(self._songs(creds, start, size) for start in offsets))
+            for page in pages:
+                songs += page
+            offset += size * len(pages)
+            full = all(len(page) == size for page in pages)
+        return songs
+
+    async def _songs(self, creds: Credentials, offset: int, count: int) -> list[Song]:
         data = await self._call(
             creds,
             "search3",
             [
-                ("query", query),
+                ("query", '""'),
                 ("songCount", str(count)),
+                ("songOffset", str(offset)),
                 ("artistCount", "0"),
                 ("albumCount", "0"),
             ],

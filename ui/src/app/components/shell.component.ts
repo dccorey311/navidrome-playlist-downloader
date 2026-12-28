@@ -19,11 +19,13 @@ import {
   faDownload,
   faTachometerAlt,
   faTimesCircle,
+  faUser,
 } from '@fortawesome/free-solid-svg-icons';
 import { NgbDropdownModule } from '@ng-bootstrap/ng-bootstrap';
 import { fromEvent, merge } from 'rxjs';
 import { SpeedPipe } from '../pipes';
 import { DownloadsService } from '../services/downloads.service';
+import { ImportTurnService } from '../services/import-turn.service';
 import { MeTubeSocket } from '../services/metube-socket.service';
 import { SessionService } from '../services/session.service';
 import { ThemeService } from '../services/theme.service';
@@ -57,6 +59,7 @@ interface VersionInfo {
 export class ShellComponent implements OnDestroy {
   readonly session = inject(SessionService);
   readonly theme = inject(ThemeService);
+  readonly turn = inject(ImportTurnService);
   private downloads = inject(DownloadsService);
   private socket = inject(MeTubeSocket);
   private http = inject(HttpClient);
@@ -107,6 +110,7 @@ export class ShellComponent implements OnDestroy {
   readonly faGithub = faGithub;
   readonly faTachometerAlt = faTachometerAlt;
   readonly faTimesCircle = faTimesCircle;
+  readonly faUser = faUser;
 
   constructor() {
     fromEvent(window, 'hashchange')
@@ -148,6 +152,7 @@ export class ShellComponent implements OnDestroy {
           });
         }
       });
+    this.turn.watch().pipe(takeUntilDestroyed(this.destroyRef)).subscribe();
     this.downloads.loading = true;
     this.socket.connect();
   }

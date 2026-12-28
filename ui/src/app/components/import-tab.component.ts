@@ -2,6 +2,8 @@ import {
   ChangeDetectionStrategy,
   Component,
   DestroyRef,
+  ElementRef,
+  NgZone,
   computed,
   inject,
   input,
@@ -9,7 +11,18 @@ import {
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
-import { Subscription, finalize, last, switchMap, tap } from 'rxjs';
+import { FontAwesomeModule } from '@fortawesome/angular-fontawesome';
+import {
+  faCheckCircle,
+  faCopy,
+  faDownload,
+  faFileExport,
+  faRedoAlt,
+  faTimesCircle,
+  faTrashAlt,
+  faUser,
+} from '@fortawesome/free-solid-svg-icons';
+import { Subscription, finalize, fromEvent, last, merge, switchMap, tap } from 'rxjs';
 import { copyText, saveFile } from '../clipboard';
 import { errorMessage } from '../error-message';
 import { formatDuration } from '../pipes';
@@ -26,8 +39,11 @@ import {
   VideoMatch,
   VideoRef,
 } from '../services/navidrome-api.service';
+import { ImportTurnService } from '../services/import-turn.service';
+import { ToastService } from '../services/toast.service';
 
 export type ImportPage = 'import' | 'review' | 'done';
+type Filter = MatchStatus | 'all' | 'open';
 
 interface ReviewRow extends ImportRow {
   choice: number;
@@ -50,6 +66,9 @@ const asReviewRow = (row: ImportRow): ReviewRow => ({
   videoTicked: false,
 });
 
+/** Not certainly in the library, and not sent to the download queue either. */
+const isOpen = (row: ReviewRow) => row.status !== 'matched' && !row.queued;
+
 const subtitle = (...parts: string[]) => parts.filter(Boolean).join(' · ');
 
 function csvCell(value: string): string {
@@ -62,12 +81,24 @@ function csvCell(value: string): string {
 @Component({
   selector: 'app-import-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [FormsModule],
+  imports: [FormsModule, FontAwesomeModule],
   templateUrl: './import-tab.component.html',
+  styleUrl: './import-tab.component.sass',
 })
 export class ImportTabComponent {
   private api = inject(NavidromeApi);
   private destroyRef = inject(DestroyRef);
+  private toasts = inject(ToastService);
+  readonly turn = inject(ImportTurnService);
+
+  readonly faCheckCircle = faCheckCircle;
+  readonly faCopy = faCopy;
+  readonly faDownload = faDownload;
+  readonly faFileExport = faFileExport;
+  readonly faRedoAlt = faRedoAlt;
+  readonly faTimesCircle = faTimesCircle;
+  readonly faTrashAlt = faTrashAlt;
+  readonly faUser = faUser;
 
   /** The page the address asks for; without anything to show there, the first one. */
   readonly page = input<ImportPage>('import');
@@ -84,22 +115,27 @@ export class ImportTabComponent {
 
   readonly job = signal<ImportJob | null>(null);
   readonly rows = signal<ReviewRow[]>([]);
-  readonly filter = signal<MatchStatus | 'all'>('all');
-  readonly filters: { id: MatchStatus | 'all'; label: string }[] = [
+  readonly filter = signal<Filter>('all');
+  readonly filters: { id: Filter; label: string }[] = [
     { id: 'all', label: 'All' },
     { id: 'matched', label: 'Matched' },
     { id: 'uncertain', label: 'Uncertain' },
     { id: 'missing', label: 'Missing' },
+    { id: 'open', label: 'Not downloaded' },
   ];
-  readonly shownRows = computed(() =>
-    this.filter() === 'all'
-      ? this.rows()
-      : this.rows().filter((row) => row.status === this.filter()),
-  );
+  readonly shownRows = computed(() => {
+    const filter = this.filter();
+    if (filter === 'all') return this.rows();
+    return this.rows().filter(filter === 'open' ? isOpen : (row) => row.status === filter);
+  });
   readonly missing = computed(() => this.rows().filter((row) => row.status === 'missing'));
   readonly counts = computed(() => {
-    const counts = { matched: 0, uncertain: 0, missing: 0 };
-    this.rows().forEach((row) => counts[row.status]++);
+    const rows = this.rows();
+    const counts = { all: rows.length, matched: 0, uncertain: 0, missing: 0, open: 0 };
+    rows.forEach((row) => {
+      counts[row.status]++;
+      counts.open += isOpen(row) ? 1 : 0;
+    });
     return counts;
   });
   readonly selected = computed(() =>
@@ -129,6 +165,7 @@ export class ImportTabComponent {
   readonly downloadError = signal('');
   /** A search or another check of the job on screen. */
   private work = new Subscription();
+  private matching?: Subscription;
 
   readonly name = signal('');
   readonly isPublic = signal(false);
@@ -148,17 +185,45 @@ export class ImportTabComponent {
     return job?.total ? Math.round((job.done / job.total) * 100) : 0;
   });
 
+  constructor() {
+    // Reading and ticking keep the user's turn too. Outside Angular: most of these
+    // events change nothing on the page.
+    const page = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
+    inject(NgZone).runOutsideAngular(() =>
+      merge(
+        ...['pointerdown', 'keydown', 'wheel', 'touchmove'].map((name) =>
+          fromEvent(page, name, { passive: true }),
+        ),
+      )
+        .pipe(takeUntilDestroyed(this.destroyRef))
+        .subscribe(() => this.turn.keep()),
+    );
+  }
+
+  /** Let the next person in. The review stays, to go on with in a later turn. */
+  finish() {
+    this.turn.finish().subscribe({
+      next: () => {
+        this.matching?.unsubscribe();
+        this.stopWork();
+        location.hash = '#/import';
+      },
+      error: (err) => this.toasts.error(errorMessage(err)),
+    });
+  }
+
   startImport() {
     const url = this.url.trim();
-    if (!url || this.importing()) {
+    if (!url || this.importing() || this.turn.other()) {
       return;
     }
     this.importError.set('');
     this.importing.set(true);
-    this.api
+    this.matching = this.api
       .startImport(url)
       .pipe(
         switchMap((job) => {
+          this.turn.refresh();
           this.progress.set(job);
           return this.api.followImport(job.id);
         }),
@@ -422,7 +487,7 @@ export class ImportTabComponent {
   create() {
     const job = this.job();
     const name = this.name().trim();
-    if (!job || this.creating()) {
+    if (!job || this.creating() || this.checking() || !this.selected().length) {
       return;
     }
     if (!name) {

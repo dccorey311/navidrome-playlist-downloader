@@ -16,6 +16,10 @@ Navidrome playlist importer. One aiohttp server, one Angular page, one login.
 - The browser may only queue videos an import's own playlist or search returned
   (`ImportJob.video_ids`), apart from the URL box.
 - Keep the names and formats of the files in `/downloads/.metube`: old ones must still load.
+- One person at a time imports (`app/navidrome/turn.py`): every route that works on an import
+  takes the turn, and what a page asks for by itself must not keep it, or a session, alive.
+- Matching reads the library once per import and works in memory (`library.py`); no Navidrome
+  request per song.
 - No new settings, database or external metadata lookups.
 - URLs go through `url_guard.py`; anything that becomes a path is untrusted.
 
@@ -24,7 +28,8 @@ Navidrome playlist importer. One aiohttp server, one Angular page, one login.
 - `app/main.py`, `app/ytdl.py`: server and download queue, from MeTube, in MeTube's style.
 - `app/navidrome/`: login, importer, matcher, YouTube search, playlist manager. `ruff format`.
 - `ui/src/app/components/`: `shell` (navbar, tabs), `download-tab`, `import-tab`,
-  `playlists-tab`, `login`. Standalone, OnPush.
+  `playlists-tab`, `login`. Standalone, OnPush. What the tabs share in looks is in
+  `styles/_sections.sass`.
 
 ## Checks
 

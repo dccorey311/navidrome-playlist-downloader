@@ -10,7 +10,9 @@
           [href]="link(item.id)"
           [class.active]="tab() === item.id"
           [attr.aria-current]="tab() === item.id ? 'page' : null"
-          >{{ item.label }}</a
+          >{{ item.label }}@if (item.id === 'import' && turn.other()) {
+            <span class="in-use" [title]="turn.other() + ' is using the importer'"><fa-icon [icon]="faUser" /> {{ turn.other() }}</span>
+          }</a
         >
       }
     </nav>

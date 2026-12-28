@@ -25,6 +25,7 @@ class Session:
     csrf_token: str
     last_seen: float
     jobs: OrderedDict[str, ImportJob] = field(default_factory=OrderedDict)
+    closed: bool = False
 
     def check_csrf(self, token: str | None) -> bool:
         return bool(token) and hmac.compare_digest(self.csrf_token, token or "")
@@ -35,10 +36,19 @@ class Session:
             _, old = self.jobs.popitem(last=False)
             old.cancel()
 
-    def close(self) -> None:
+    @property
+    def busy(self) -> bool:
+        """Whether something is being matched or searched for this session."""
+        return any(job.is_running() for job in self.jobs.values())
+
+    def cancel_jobs(self) -> None:
         for job in self.jobs.values():
             job.cancel()
+
+    def close(self) -> None:
+        self.cancel_jobs()
         self.jobs.clear()
+        self.closed = True
 
 
 class SessionStore:

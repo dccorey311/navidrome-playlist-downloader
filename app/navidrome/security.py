@@ -123,6 +123,8 @@ class Gate:
     api_prefix: str
     socket_path: str
     public_handlers: set[Handler]
+    # What an open page asks for by itself.
+    polled_handlers: set[Handler]
     public_files: Path | None = None
 
     def is_public(self, request: web.Request) -> bool:
@@ -145,7 +147,8 @@ class Gate:
         # An open page polls or reconnects its socket by itself, which must not
         # keep an abandoned session alive.
         is_socket = request.path.startswith(self.socket_path)
-        session = self.sessions.get(session_cookie(request), touch=not is_socket)
+        polled = is_socket or request.match_info.route.handler in self.polled_handlers
+        session = self.sessions.get(session_cookie(request), touch=not polled)
         if session is None:
             raise ApiError(401, "Your session has expired. Please log in again.")
         # Nothing a client sends over the socket changes anything.
