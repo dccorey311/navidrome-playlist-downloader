@@ -5,11 +5,15 @@ import pytest
 from navidrome.normalize import (
     clean_channel_name,
     clean_youtube_title,
+    expose_extras,
+    guests,
     normalize_artist,
     normalize_title,
     normalize_title_bare,
+    recording_kinds,
     split_artist_title,
     split_artists,
+    strip_film_credit,
     version_flags,
 )
 
@@ -107,3 +111,37 @@ def test_version_flags() -> None:
     assert version_flags("Song (Live at Wembley)") == {"live"}
     assert version_flags("Song - Acoustic Remix") == {"acoustic", "remix"}
     assert version_flags("Alive") == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("text", "title", "kinds"),
+    [
+        ("Danza Kuduro (Super Slowed)", "Danza Kuduro", {"altered"}),
+        ("BOSS BITCH (TEKK SPED UP)", "Boss Bitch", {"altered"}),
+        ("Joji - X (1 HOUR)", "X", {"altered"}),
+        ("Dynamite (Made Famous by Taio Cruz)", "Dynamite", {"cover"}),
+        ("Shakira - Hips Don't Lie (GRAMMYs on CBS)", "Hips Don't Lie", {"live"}),
+        ("Oasis - Live Forever", "Live Forever", set()),
+        ("Oasis - Live Forever (Live)", "Live Forever", {"live"}),
+        ("Song (Spanish Version)", "Song", {"version"}),
+        ("Song (Album Version) [2015 Remaster]", "Song", set()),
+        ("Song (Official UK Version)", "Song", set()),
+        ("Song - Radio Edit", "Song", set()),
+        ("Song (Official 4K Video)", "Song", set()),
+    ],
+)
+def test_recording_kinds(text: str, title: str, kinds: set[str]) -> None:
+    assert recording_kinds(text, title, ["Oasis"]) == kinds
+
+
+def test_what_a_title_says_beyond_the_song() -> None:
+    assert expose_extras("A ft. B - Song | Festival 2019") == "A  - Song (Festival 2019)"
+    assert expose_extras("Song ft. B (Encore)") == "Song  (Encore)"
+    assert guests("Song (feat. B & C) [Lyrics]") == ["B", "C"]
+    assert guests("A ft. B - Song") == ["B"]
+    assert guests("Left Alone") == []
+    assert strip_film_credit("Song (from Birds of Prey: The Album)") == "Song"
+    assert strip_film_credit('Song - From the Motion Picture "Drive"') == "Song"
+    assert (
+        strip_film_credit("Song (from The Wildlife Concert)") == "Song (from The Wildlife Concert)"
+    )

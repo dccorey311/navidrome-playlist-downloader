@@ -33,7 +33,7 @@ _YT_JUNK_WORD = (
     r"visuali[sz]er|performance|hd|hq|4k|1080p|720p|mv|m/v|full|song|explicit"
 )
 _YT_JUNK_BRACKET = re.compile(
-    rf"\s*[\(\[\u3010]\s*(?:{_YT_JUNK_WORD})(?:[\s/&|,.]+(?:{_YT_JUNK_WORD}))*\s*[\)\]\u3011]",
+    rf"\s*[\(\[\u3010]\s*(?:{_YT_JUNK_WORD})(?:[\s/&|,.-]+(?:{_YT_JUNK_WORD}))*\s*[\)\]\u3011]",
     re.IGNORECASE,
 )
 _YT_JUNK_TRAILING = re.compile(
@@ -162,6 +162,88 @@ def clean_youtube_title(title: str) -> str:
 def clean_channel_name(channel: str) -> str:
     """ "Artist - Topic" / "ArtistVEVO" / "Artist Official" -> "Artist"."""
     return _CHANNEL_SUFFIX.sub("", channel).strip()
+
+
+# What makes a video another recording than the song it is named after. Found in the words
+# that :func:`normalize_text` leaves, once the song's own title and artists are taken out.
+_RECORDINGS = {
+    "live": r"live|unplugged|(?:en|ao|al) vivo|en directo|in concert|concert|festival|glastonbury|"
+    r"grammys?|vmas?|emas?|awards?|olympics?|halftime|super bowl|top of the pops|letterman|"
+    r"kimmel|snl|on (?:cbs|nbc|abc|bbc|mtv)|performs|performing|sessions?|soundcheck|"
+    r"rehearsals?|world tour",
+    "altered": r"(?:super )?slowed|slow(?:ed)? down|sp(?:ed|eed|eeded) ?up|reverb|nightcore|"
+    r"daycore|chipmunk|pitched|[38]d audio|8d|4\d\d ?hz|bass ?boost(?:ed)?|(?:hard)?tekk?|"
+    r"hardstyle|phonk|loop(?:ed)?|\d+ hours?|extended|tik ?tok",
+    "remix": r"remix(?:es|ed)?|rmx|mash ?up|bootleg|rework(?:ed)?|medley|megamix",
+    "acoustic": r"acoustic|acustic[ao]|stripped|piano|orchestral|a ?cap?pella",
+    "instrumental": r"instrumentals?|karaoke|backing track|playback|minus one",
+    "cover": r"covers?|covered|tribute|made famous|in the style of|originally (?:performed )?by|"
+    r"kidz bop|lullaby|music box|8 bit|parody|reaction|tutorial|lesson",
+    "unfinished": r"demo|snippet|teaser|trailer|preview|full album|just dance|behind the scenes|"
+    r"making of|interview",
+    "rerecorded": r"re ?recorded|re ?recording",
+}
+_RECORDING = {kind: re.compile(rf"\b(?:{words})\b") for kind, words in _RECORDINGS.items()}
+# "Spanish Version" and "Tiesto Edit" are other recordings; "Album Version" is the song itself.
+_OTHER_VERSION = re.compile(
+    r"\b(?!(?:album|single|radio|original|main|standard|full|explicit|clean|official|video|audio|"
+    r"lyrics?|music|soundtrack|film|movie|lp|hd|hq|4k|uk|us|mono|stereo|"
+    r"remaster(?:ed)?|short(?:ened)?|this|the|\d{4}) )"
+    r"\w+ (?:version|edit|mix)\b"
+)
+
+
+def recording_kinds(text: str, title: str, artists: list[str]) -> frozenset[str]:
+    """How *text* says that it is not the plain studio recording of *title*: live, altered...
+
+    The song's own name doesn't count: "Live Forever" is not live, "Live Forever (Live)" is.
+    """
+    words = normalize_text(text)
+    own = [normalize_title_bare(title), *(normalize_text(artist) for artist in artists)]
+    for name in sorted(filter(None, own), key=len, reverse=True):
+        # A mark, so that the words around it don't become neighbours.
+        words = re.sub(rf"\b{re.escape(name)}\b", "/", words, count=1)
+    kinds = {kind for kind, pattern in _RECORDING.items() if pattern.search(words)}
+    if _OTHER_VERSION.search(words):
+        kinds.add("version")
+    return frozenset(kinds)
+
+
+_FEAT_NAMES = re.compile(
+    r"\s(?:feat\.?|ft\.?|featuring)\s.*?(?=\s-\s|\s*[\(\[|\u2502]|$)", re.IGNORECASE
+)
+_GUESTS = re.compile(
+    r"[\s\(\[](?:feat\.?|ft\.?|featuring)\s+(.+?)(?=\s-\s|[\(\)\[\]|\u2502]|$)", re.IGNORECASE
+)
+_FILM_CREDIT = re.compile(
+    r"\s*(?:[\(\[]|-\s)\s*(?:music )?from\b[^\)\]]*"
+    r"\b(?:album|soundtrack|motion picture|film|movie|series)\b[^\)\]]*[\)\]]?",
+    re.IGNORECASE,
+)
+
+
+def strip_film_credit(title: str) -> str:
+    """Drop '(from Birds of Prey: The Album)' and '- From the Motion Picture "Drive"'."""
+    return _FILM_CREDIT.sub("", title).strip()
+
+
+def guests(title: str) -> list[str]:
+    """The artists that a title names after "feat."."""
+    names: list[str] = []
+    for found in _GUESTS.findall(title):
+        whole, *parts = split_artists(found.strip())
+        names += parts or [whole]
+    return names
+
+
+def expose_extras(title: str) -> str:
+    """ "Song ft. B | Festival 2019" -> "Song (Festival 2019)".
+
+    What follows a guest or a "|" is otherwise dropped along with it.
+    """
+    title = _FEAT_NAMES.sub(" ", title)
+    title, *extras = re.split(r"\s*[|\u2502]+\s*", title)
+    return " ".join([title, *(f"({extra})" for extra in extras if extra)])
 
 
 def split_artist_title(title: str) -> tuple[str, str] | None:
