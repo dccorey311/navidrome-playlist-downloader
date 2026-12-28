@@ -123,10 +123,11 @@ async def download(cfg, site, *ids, feed=None, clip=()):
                                    *clip)
         for _ in range(1200):
             # A download leaves the queue a moment before it is among the done.
-            if dq.queue.empty() and len(list(dq.done.items())) == len(ids):
+            if dq.queue.empty() and dq.notifier.completed.await_count == len(ids):
                 break
             await asyncio.sleep(0.05)
-    assert dq.queue.empty(), "timed out"
+    else:
+        raise AssertionError("timed out")
     infos = [d.info for _, d in dq.done.items()]
     assert [i.msg for i in infos if i.status != "finished"] == []
     dq.close()
