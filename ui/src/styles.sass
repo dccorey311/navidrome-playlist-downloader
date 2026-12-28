@@ -1,5 +1,5 @@
 // The palette, on top of Bootstrap's own variables, and the few pieces the
-// import and playlist pages share.
+// login, import and playlist pages share.
 
 :root
   --app-radius: 10px
@@ -103,9 +103,6 @@
 .modal
   --bs-modal-bg: var(--bs-secondary-bg)
 
-.list-group
-  --bs-list-group-bg: transparent
-
 .form-check-input:checked
   background-color: var(--app-accent)
   border-color: var(--app-accent)
@@ -116,17 +113,6 @@
   background: var(--bs-secondary-bg)
   border: 1px solid var(--bs-border-color)
   border-radius: var(--app-radius)
-
-  h1
-    font-size: 1.4rem
-    overflow-wrap: anywhere
-
-  h2
-    font-size: 1.15rem
-
-  .grow
-    flex: 1 1 14rem
-    width: auto
 
 .sub
   color: var(--bs-secondary-color)
@@ -156,19 +142,25 @@
 .tracks
   margin-bottom: 1rem
 
+// Rows like those of the download tables.
 .track
   display: grid
   grid-template-columns: auto 1fr 1.3fr auto
   gap: 0.4rem 0.9rem
   align-items: center
-  margin-bottom: 0.4rem
-  padding: 0.6rem 0.9rem
-  background: var(--bs-secondary-bg)
-  border: 1px solid var(--bs-border-color)
-  border-radius: var(--app-radius)
+  padding: 0.6rem 0.5rem
+  border-bottom: 1px solid var(--bs-border-color)
 
   &.plain
     grid-template-columns: auto 1fr auto
+
+  &.link
+    grid-template-columns: 1fr auto
+    color: inherit
+    text-decoration: none
+
+    &:hover
+      background: var(--bs-secondary-bg)
 
   > .form-check-input
     width: 1.15rem
@@ -197,19 +189,23 @@
     min-width: 0
     overflow-wrap: anywhere
 
-.missing-list
-  max-height: 24rem
-  margin: 0
-  overflow-y: auto
-  overflow-wrap: anywhere
-
+// On a phone: the song with its status, then the match, then the download,
+// with bigger targets for a finger.
 @media (max-width: 679.98px)
-  .track:not(.plain)
-    grid-template-columns: auto 1fr
+  .track
+    .form-check-input
+      width: 1.4rem
+      height: 1.4rem
 
-    > .match, > .status, > .actions
-      grid-column: 2
-      justify-self: start
+    .btn-sm
+      padding: 0.45rem 0.75rem
 
-    > .match
-      width: 100%
+  .track:not(.plain, .link)
+    grid-template-columns: auto 1fr auto
+
+    > .status
+      grid-row: 1
+      grid-column: 3
+
+    > .match, > .video
+      grid-column: 2 / -1

@@ -23,6 +23,7 @@ from navidrome.providers.youtube import Extractor, YouTubeProvider, ytdlp_extrac
 from navidrome.security import GATE, Gate, add_security_headers
 from navidrome.sessions import LoginRateLimiter, SessionStore
 from navidrome.subsonic import SubsonicClient
+from navidrome.turn import ImportTurn
 from navidrome.urls import FETCH_TIMEOUT, Source
 
 log = logging.getLogger(__name__)
@@ -65,13 +66,13 @@ class Importer:
                 ),
                 subsonic=subsonic,
                 queue=self.queue,
+                turn=ImportTurn(),
                 runner=ImportRunner(
                     subsonic=subsonic,
                     http=out,
                     providers=self.providers or self._default_providers(out),
                     max_tracks=settings.max_playlist_tracks,
                     threshold=settings.match_auto_tick_threshold,
-                    concurrency=settings.match_concurrency,
                     extract=self.extract or self._ytdlp,
                 ),
             )
@@ -127,6 +128,7 @@ def attach(
         api_prefix=prefix + "api/",
         socket_path=prefix + "socket.io",
         public_handlers={healthz, api.get_session, api.login, *public_handlers},
+        polled_handlers={api.get_turn},
         public_files=public_files.resolve() if public_files else None,
     )
     app.router.add_get(prefix + "healthz", healthz)

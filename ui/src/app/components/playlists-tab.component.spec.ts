@@ -119,7 +119,7 @@ describe('PlaylistsTabComponent', () => {
     request.flush({ ok: true });
     reloaded();
 
-    press(root.querySelector<HTMLElement>('.panel input[type=checkbox]')!);
+    press(root.querySelector<HTMLElement>('.add-url-box input[type=checkbox]')!);
     request = http.expectOne({ method: 'PATCH', url });
     expect(request.request.body).toEqual({ public: true });
   });

@@ -45,6 +45,19 @@ main
       background: var(--bs-primary)
       color: #fff
 
+  .in-use
+    display: inline-block
+    max-width: 8rem
+    margin-left: 0.35rem
+    overflow: hidden
+    text-overflow: ellipsis
+    vertical-align: bottom
+    font-size: 0.85rem
+    color: var(--app-warn)
+
+  .active .in-use
+    color: inherit
+
 .download-metrics
   display: flex
   flex-wrap: wrap

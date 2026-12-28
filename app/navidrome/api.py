@@ -34,6 +34,7 @@ from navidrome.subsonic import (
     SubsonicError,
     make_token,
 )
+from navidrome.turn import ImportTurn
 from navidrome.video_search import watch_url
 
 log = logging.getLogger(__name__)
@@ -59,6 +60,7 @@ class Services:
     subsonic: SubsonicClient
     runner: ImportRunner
     queue: QueueVideo
+    turn: ImportTurn
 
 
 SERVICES = web.AppKey("services", Services)
@@ -148,6 +150,28 @@ async def logout(request: web.Request) -> web.Response:
     return response
 
 
+# --- whose turn it is to import ---------------------------------------------------------
+
+
+def _turn_info(request: web.Request) -> web.Response:
+    return web.json_response(request.app[SERVICES].turn.to_public(request[SESSION]))
+
+
+async def get_turn(request: web.Request) -> web.Response:
+    return _turn_info(request)
+
+
+async def keep_turn(request: web.Request) -> web.Response:
+    """Somebody is still busy on the page, for example ticking songs."""
+    request.app[SERVICES].turn.touch(request[SESSION])
+    return _turn_info(request)
+
+
+async def finish_turn(request: web.Request) -> web.Response:
+    request.app[SERVICES].turn.finish(request[SESSION])
+    return _turn_info(request)
+
+
 # --- import -----------------------------------------------------------------------------
 
 
@@ -167,11 +191,19 @@ def _job(request: web.Request) -> ImportJob:
     job = request[SESSION].jobs.get(_path_id(request, "job_id"))
     if job is None:
         raise ApiError(404, "That import is no longer available. Start it again.")
+    request.app[SERVICES].turn.touch(request[SESSION])
+    return job
+
+
+def _job_in_turn(request: web.Request) -> ImportJob:
+    """The import named in the path, to work on: only in the user's own turn."""
+    job = _job(request)
+    request.app[SERVICES].turn.take(request[SESSION])
     return job
 
 
 def _finished_job(request: web.Request) -> ImportJob:
-    job = _job(request)
+    job = _job_in_turn(request)
     if job.state is not JobState.DONE:
         raise ApiError(409, "The import hasn't finished yet.")
     return job
@@ -180,6 +212,7 @@ def _finished_job(request: web.Request) -> ImportJob:
 async def start_import(request: web.Request) -> web.Response:
     svc, session = request.app[SERVICES], request[SESSION]
     body = await _body(request, ImportBody)
+    svc.turn.take(session)
     job = svc.runner.start(body.url, session.creds)
     session.add_job(job)
     return web.json_response(job.progress())
@@ -314,7 +347,7 @@ async def cancel_search(request: web.Request) -> web.Response:
 
 async def download_songs(request: web.Request) -> web.Response:
     """Queue videos that belong to this import, and only those."""
-    job = _job(request)
+    job = _job_in_turn(request)
     body = await _body(request, DownloadBody)
     if any(song.video_id not in job.video_ids(song.index) for song in body.songs):
         raise ApiError(400, "Some of these videos aren't part of this import.")
@@ -489,6 +522,9 @@ def add_routes(app: web.Application, prefix: str) -> None:
     post(prefix + "/login", login)
     post(prefix + "/logout", logout)
 
+    get(prefix + "/importer", get_turn)
+    post(prefix + "/importer", keep_turn)
+    app.router.add_delete(prefix + "/importer", finish_turn)
     post(prefix + "/import", start_import)
     get(prefix + "/import/{job_id}", get_import)
     get(prefix + "/import/{job_id}/events", import_events)

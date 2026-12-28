@@ -188,6 +188,29 @@ describe('App', () => {
     http.expectOne('api/playlists/abc');
   });
 
+  it('shows in the navbar who else is using the importer', () => {
+    vi.useFakeTimers();
+    start(LOGGED_IN);
+    const tab = () => root.querySelectorAll('nav a')[1].textContent!.replace(/\s+/g, ' ').trim();
+    const answer = (holder: string | null, mine: boolean) => {
+      http.expectOne('api/importer').flush({ holder, mine });
+      fixture.detectChanges();
+    };
+    vi.advanceTimersByTime(0);
+    answer('bob', false);
+    expect(tab()).toBe('Import playlist bob');
+    vi.advanceTimersByTime(5000);
+    answer('corey', true);
+    expect(tab()).toBe('Import playlist');
+
+    button('Log out').click();
+    http.expectOne('api/logout').flush({ ok: true });
+    fixture.detectChanges();
+    vi.advanceTimersByTime(20_000);
+    http.expectNone('api/importer');
+    vi.useRealTimers();
+  });
+
   it('counts downloads in the navbar', () => {
     start(LOGGED_IN);
     const item = (url: string, status: string, speed = 0) => [url, { url, title: url, status, speed }];

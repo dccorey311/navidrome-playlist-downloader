@@ -1,6 +1,7 @@
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { ImportTurnService } from '../services/import-turn.service';
 import { ImportTabComponent } from './import-tab.component';
 
 const candidate = (id: string, score: number, title = `Song ${id}`) => ({
@@ -70,6 +71,8 @@ describe('ImportTabComponent', () => {
   };
   const rows = () => Array.from(root.querySelectorAll<HTMLElement>('.track'));
   const ticks = () => rows().map((row) => row.querySelector('input')!.checked);
+  const filters = () =>
+    Array.from(root.querySelectorAll('.filters button')).map((b) => b.textContent!.trim());
   const text = () => root.textContent!.replace(/\s+/g, ' ');
 
   const match = () => {
@@ -78,6 +81,13 @@ describe('ImportTabComponent', () => {
     const request = http.expectOne('api/import');
     expect(request.request.body).toEqual({ url: 'https://open.spotify.com/playlist/x' });
     request.flush({ ...JOB, rows: undefined, state: 'fetching', total: 0, done: 0 });
+    turnIs('me', true);
+  };
+  const turnIs = (holder: string | null, mine = false) => {
+    if (!http.match('api/importer').map((request) => request.flush({ holder, mine })).length) {
+      TestBed.inject(ImportTurnService).refresh();
+      http.expectOne('api/importer').flush({ holder, mine });
+    }
     fixture.detectChanges();
   };
   const review = (playlists: object[] = [], job: object = JOB) => {
@@ -144,11 +154,14 @@ describe('ImportTabComponent', () => {
     expect(text()).toContain('Only the first songs were read.');
     expect(ticks()).toEqual([true, false, false]);
     expect(rows()[2].querySelector('input')!.disabled).toBe(true);
-    expect(text()).toContain('1 matched1 uncertain1 missing1 selected');
+    expect(filters()).toEqual([
+      'All (3)', 'Matched (1)', 'Uncertain (1)', 'Missing (1)', 'Not downloaded (2)',
+    ]);
+    expect(text()).toContain('1 of 3 songs selected');
 
     rows()[1].querySelector('input')!.click();
     fixture.detectChanges();
-    expect(text()).toContain('2 selected');
+    expect(text()).toContain('2 of 3 songs selected');
     press('Untick all uncertain');
     expect(ticks()).toEqual([true, false, false]);
     rows()[0].querySelector('input')!.click();
@@ -157,10 +170,90 @@ describe('ImportTabComponent', () => {
     press('Tick all matched');
     expect(ticks()).toEqual([true, false, false]);
 
-    press('Uncertain');
+    press('Uncertain (1)');
     expect(rows().length).toBe(1);
-    press('All');
+    press('All (3)');
     expect(rows().length).toBe(3);
+  });
+
+  it('lists what is not downloaded yet: uncertain, missing and unsure on YouTube', () => {
+    search();
+    finishSearch();
+    press('Not downloaded (4)');
+    const titles = () => rows().map((row) => row.querySelector('.song div')!.textContent);
+    expect(titles()).toEqual(['Two', '=Three', 'Four', 'Five']);
+    expect(rows()[2].textContent).toContain('unsure');
+
+    starting('Download selected (1)').click();
+    http.expectOne('api/import/job1/download').flush({ queued: 1 });
+    fixture.detectChanges();
+    expect(titles()).toEqual(['Two', 'Four', 'Five']);
+    expect(filters()).toContain('Not downloaded (3)');
+  });
+
+  // --- one person at a time ---
+
+  it('says who is using the importer, and lets nobody else start', () => {
+    turnIs('bob');
+    expect(text()).toContain('bob is using the importer.');
+    expect(button('Match').disabled).toBe(true);
+    fixture.componentInstance.url = 'https://open.spotify.com/playlist/x';
+    fixture.componentInstance.startImport();
+    http.expectNone('api/import');
+
+    turnIs(null);
+    expect(text()).not.toContain('is using the importer');
+    expect(button('Match').disabled).toBe(false);
+  });
+
+  it('keeps a review for later while somebody else has the importer', () => {
+    review();
+    turnIs('bob');
+    expect(text()).toContain('Your review is kept until then.');
+    for (const name of ['Create playlist', 'Check again', 'Download missing (1)']) {
+      expect(button(name).disabled).toBe(true);
+    }
+    expect(rows().length).toBe(3);
+    turnIs(null);
+    expect(button('Create playlist').disabled).toBe(false);
+  });
+
+  it('finishes, and leads back to the review', () => {
+    review();
+    press('Finish');
+    const request = http.expectOne('api/importer');
+    expect(request.request.method).toBe('DELETE');
+    request.flush({ holder: null, mine: false });
+    expect(location.hash).toBe('#/import');
+    fixture.componentRef.setInput('page', 'import');
+    fixture.detectChanges();
+    expect(button('Finish')).toBeUndefined();
+    expect(root.querySelector('a')!.getAttribute('href')).toBe('#/review');
+    expect(text()).toContain('Back to your review of “Road trip”');
+  });
+
+  it('finishing while songs are matched stops following them', () => {
+    match();
+    press('Finish');
+    http.expectOne({ method: 'DELETE', url: 'api/importer' }).flush({ holder: null, mine: false });
+    fixture.detectChanges();
+    vi.advanceTimersByTime(5000);
+    http.expectNone('api/import/job1');
+    expect(button('Match').disabled).toBe(false);
+  });
+
+  it('tells the server about a busy user once a minute, and only in their own turn', () => {
+    const act = () => root.dispatchEvent(new Event('pointerdown'));
+    act();
+    http.expectNone('api/importer');
+    review();
+    act();
+    act();
+    const kept = http.expectOne({ method: 'POST', url: 'api/importer' });
+    kept.flush({ holder: 'me', mine: true });
+    vi.advanceTimersByTime(60_000);
+    act();
+    http.expectOne({ method: 'POST', url: 'api/importer' });
   });
 
   it('creates the playlist from the ticked rows and the chosen matches', () => {

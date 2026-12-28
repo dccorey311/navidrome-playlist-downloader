@@ -1,6 +1,5 @@
-// Shared by the root component and the section components split out of it:
-// the collapsible section headers, the download/subscription tables and the
-// help labels. A partial rather than global styles, so each component keeps
+// Shared by the three tabs and the sections of the Download tab: the box at the
+// top, the section headers, the download tables and the help labels. A partial rather than global styles, so each component keeps
 // its own emulated scope and tables elsewhere (modals) are left alone.
 
 .metube-section-header
@@ -64,3 +63,36 @@ td
 
   &:focus
     outline: none
+
+.add-url-box
+  max-width: 960px
+  margin: 2.5rem auto
+
+.action-group-label
+  font-size: 0.7rem
+  text-transform: uppercase
+  letter-spacing: 0.05em
+  color: var(--bs-secondary-color)
+  margin-bottom: 0.4rem
+
+.fixed-settings
+  margin-bottom: 1.75rem
+  color: var(--bs-secondary-color)
+
+// A field with its button: fused, and below each other on a phone.
+@media (max-width: 767.98px)
+  .input-group.stack
+    flex-direction: column
+    gap: 0.5rem
+    box-shadow: none !important
+
+    > *
+      width: 100%
+      margin: 0 !important
+      border-radius: var(--bs-border-radius-lg) !important
+
+.filters
+  display: flex
+  flex-wrap: wrap
+  gap: 0.4rem
+  margin-bottom: 0.5rem

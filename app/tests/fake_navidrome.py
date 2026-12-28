@@ -20,6 +20,7 @@ class FakeNavidrome:
     calls: list[tuple[str, list[tuple[str, str]]]] = field(default_factory=list)
     fail_next: int = 0
     down: bool = False
+    page_limit: int = 10_000
     _ids: itertools.count = field(default_factory=lambda: itertools.count(1))
 
     def add_song(self, title: str, artist: str, album: str = "", duration: int = 200) -> str:
@@ -118,14 +119,18 @@ class FakeNavidrome:
         return "".join(c for c in decomposed if not unicodedata.combining(c))
 
     def _ep_search3(self, user: str, p: dict[str, str], _: list) -> httpx.Response:
-        """Like Navidrome: every query word must appear in title/artist/album (accent-folded)."""
-        words = [w for w in self._fold(p["query"]).replace("(", " ").replace(")", " ").split()]
+        """Like Navidrome: every query word must appear in title/artist/album (accent-folded).
+        An empty query lists all songs."""
+        query = "" if p["query"] == '""' else p["query"]
+        words = [w for w in self._fold(query).replace("(", " ").replace(")", " ").split()]
         hits = [
             s
             for s in self.songs
             if all(w in self._fold(f"{s['title']} {s['artist']} {s['album']}") for w in words)
         ]
-        return self._ok(searchResult3={"song": hits[: int(p.get("songCount", 20))]})
+        start = int(p.get("songOffset", 0))
+        count = min(int(p.get("songCount", 20)), self.page_limit)
+        return self._ok(searchResult3={"song": hits[start : start + count]})
 
     def _ep_getPlaylists(self, user: str, p: dict[str, str], _: list) -> httpx.Response:
         visible = [pl for pl in self.playlists.values() if pl["owner"] == user or pl["public"]]

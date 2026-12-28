@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from navidrome.library import Library
 from navidrome.matcher import (
     MatchStatus,
     build_queries,
@@ -11,7 +12,6 @@ from navidrome.matcher import (
     rank_candidates,
     score_candidate,
 )
-from navidrome.normalize import normalize_title
 from navidrome.providers.base import SourceTrack
 from navidrome.subsonic import Song
 
@@ -250,47 +250,53 @@ def test_build_queries_order_and_dedup() -> None:
     assert build_queries(src("Plain")) == ["Plain"]
 
 
-@pytest.mark.anyio
-async def test_match_track_stops_at_first_query_with_a_match() -> None:
-    queries: list[str] = []
-    library = [song("Get Lucky", "Daft Punk", sid="1"), song("Lucky", "Britney Spears", sid="2")]
-
-    async def search(q: str, count: int) -> list[Song]:
-        queries.append(q)
-        return [] if q.startswith("Daft") else library
-
-    result = await match_track(src("Get Lucky", "Daft Punk"), search, THRESHOLD)
-    assert queries == ["Daft Punk Get Lucky", "Get Lucky"]
+def test_match_track_ranks_the_best_first() -> None:
+    library = Library([
+        song("Lucky", "Britney Spears", sid="2"),
+        song("Get Lucky", "Daft Punk", duration=300, sid="3"),
+        song("Get Lucky", "Daft Punk", sid="1"),
+    ])
+    result = match_track(src("Get Lucky (Radio Edit)", "Daft Punk"), library, THRESHOLD)
     assert result.status is MatchStatus.MATCHED
-    assert result.candidates[0].song.id == "1"
-    assert len(result.candidates) <= 3
+    assert [c.song.id for c in result.candidates] == ["1", "3"]
 
 
-@pytest.mark.anyio
-async def test_match_track_missing_has_no_candidates() -> None:
-    async def search(q: str, count: int) -> list[Song]:
-        return []
-
-    result = await match_track(src("Nothing", "Nobody"), search, THRESHOLD)
+def test_match_track_missing_has_no_candidates() -> None:
+    result = match_track(src("Nothing", "Nobody"), Library([]), THRESHOLD)
     assert result.status is MatchStatus.MISSING
     assert result.candidates == ()
 
 
-def navidrome_search(library: list[Song]):
-    """Like Navidrome: every word of the query must start a word of the song."""
-
-    async def search(query: str, count: int) -> list[Song]:
-        def has(s: Song, word: str) -> bool:
-            words = normalize_title(f"{s.title} {s.artist}".replace("(", "").replace(")", ""))
-            return any(w.startswith(word) for w in words.split())
-
-        wanted = query.lower().replace("(", "").replace(")", "").split()
-        return [s for s in library if all(has(s, word) for word in wanted)][:count]
-
-    return search
+def test_match_track_finds_a_common_title_among_many() -> None:
+    """The artist is spelled differently, so only the title leads to the song."""
+    others = [song("Intro", f"Band {i}", sid=f"o{i}") for i in range(500)]
+    library = Library([*others, song("Intro", "Молчат Дома", sid="it")])
+    result = match_track(src("Intro", "Molchat Doma"), library, THRESHOLD)
+    assert result.status is MatchStatus.MATCHED
+    assert result.candidates[0].song.id == "it"
 
 
-@pytest.mark.anyio
+def test_library_search() -> None:
+    library = Library([
+        song("Summer Rain Again", "Kite", sid="long"),
+        song("Señorita", "Shawn Mendes & Camila Cabello", album="Hits", sid="s"),
+        song("Summer Rain", "Kite", sid="short"),
+        song("Summer Rain", "Kite", sid="short"),
+    ])
+    assert len(library) == 3
+
+    def found(query: str, count: int = 9) -> list[str]:
+        return [s.id for s in library.search(query, count)]
+
+    assert found("summer rain") == ["short", "long"]
+    assert found("summer rain", 1) == ["short"]
+    assert found("KITE rai") == ["short", "long"]  # a word may be cut short
+    assert found("senorita cabello hits") == ["s"]
+    assert found("ummer") == found("summer snow") == found("...") == []
+    assert [s.id for s in library.same_title("SummerRain")] == ["short"]
+    assert library.same_title("...") == []
+
+
 @pytest.mark.parametrize(
     ("source", "wanted"),
     [
@@ -301,15 +307,15 @@ def navidrome_search(library: list[Song]):
         (src("Ghostinthewaves //", "Jessaudrey", ms=160_000), None),
     ],
 )
-async def test_match_track_finds_other_spellings(source: SourceTrack, wanted: str | None) -> None:
-    library = [
+def test_match_track_finds_other_spellings(source: SourceTrack, wanted: str | None) -> None:
+    library = Library([
         song("Summer Time Blood", "Yung Lean feat. Ecco2K & Bladee", duration=182, sid="blood"),
         song("Be Nice to Me", "Bladee", duration=128, sid="nice"),
         song("Interlude 2", "Bladee", duration=128, sid="interlude"),
         song("Судно (Борис Рыжий)", "Молчат Дома", duration=141, sid="sudno"),
         song("Судно", "Кино", duration=141, sid="other"),
-    ]
-    result = await match_track(source, navidrome_search(library), THRESHOLD)
+    ])
+    result = match_track(source, library, THRESHOLD)
     if wanted is None:
         assert result.status is MatchStatus.MISSING
     else:

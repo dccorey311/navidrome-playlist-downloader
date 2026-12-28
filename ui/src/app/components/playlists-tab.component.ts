@@ -10,6 +10,13 @@ import {
   untracked,
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { FontAwesomeModule } from '@fortawesome/angular-fontawesome';
+import {
+  faCheckCircle,
+  faChevronRight,
+  faTimesCircle,
+  faTrashAlt,
+} from '@fortawesome/free-solid-svg-icons';
 import { Observable, Subscription } from 'rxjs';
 import { errorMessage } from '../error-message';
 import { formatDuration } from '../pipes';
@@ -24,11 +31,18 @@ import {
 @Component({
   selector: 'app-playlists-tab',
   changeDetection: ChangeDetectionStrategy.OnPush,
+  imports: [FontAwesomeModule],
   templateUrl: './playlists-tab.component.html',
+  styleUrl: './playlists-tab.component.sass',
 })
 export class PlaylistsTabComponent {
   private api = inject(NavidromeApi);
   private destroyRef = inject(DestroyRef);
+
+  readonly faCheckCircle = faCheckCircle;
+  readonly faChevronRight = faChevronRight;
+  readonly faTimesCircle = faTimesCircle;
+  readonly faTrashAlt = faTrashAlt;
 
   /** The playlist to open; null for the list. */
   readonly playlistId = input<string | null>(null);

@@ -1,17 +1,17 @@
 """Matching engine: scores Navidrome songs against a source track.
 
 :func:`score_candidate`, :func:`rank_candidates` and :func:`build_queries` are pure;
-:func:`match_track` adds the Navidrome search around them.
+:func:`match_track` looks for the candidates in the library.
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
 from rapidfuzz import fuzz
 
+from navidrome.library import Library
 from navidrome.normalize import (
     normalize_artist,
     normalize_title,
@@ -28,8 +28,7 @@ from navidrome.subsonic import Song
 
 UNCERTAIN_FLOOR = 0.60
 TOP_N = 3
-SEARCH_COUNT = 20
-ARTIST_SEARCH_COUNT = 500
+SEARCH_COUNT = 50
 
 W_TITLE = 0.60
 W_ARTIST = 0.30
@@ -176,15 +175,12 @@ def build_queries(source: SourceTrack) -> list[str]:
     return unique
 
 
-SearchFn = Callable[[str, int], Awaitable[list[Song]]]
+def match_track(source: SourceTrack, library: Library, threshold: float) -> MatchResult:
+    """Search the library with each query until a song matches, then rank what was found.
 
-
-async def match_track(source: SourceTrack, search: SearchFn, threshold: float) -> MatchResult:
-    """Search Navidrome with each query until a song matches, then rank what was found.
-
-    Navidrome only finds songs that contain every word, so "SummerTime" misses "Summer Time".
-    The last search therefore goes through the artist's songs, and keeps only those with the
-    same title: a merely similar one ("Interlude 2") would be a different song.
+    A search only finds songs that contain every word, so "SummerTime" misses "Summer Time".
+    The last look is therefore for the same title in any spelling, and for no other: a merely
+    similar one ("Interlude 2") would be a different song.
     """
     songs: list[Song] = []
     ranked: list[ScoredCandidate] = []
@@ -197,13 +193,11 @@ async def match_track(source: SourceTrack, search: SearchFn, threshold: float) -
         status = classify(ranked[0].score if ranked else None, threshold)
 
     for query in build_queries(source):
-        rank(await search(query, SEARCH_COUNT))
+        rank(library.search(query, SEARCH_COUNT))
         if status is MatchStatus.MATCHED:
             break
     else:
-        if source.artists and source.artists[0].strip():
-            by_artist = await search(source.artists[0].strip(), ARTIST_SEARCH_COUNT)
-            rank([song for song in by_artist if same_title(source.title, song.title)])
+        rank(library.same_title(source.title))
     if status is MatchStatus.MISSING:
         return MatchResult(status, ())
     return MatchResult(status, tuple(ranked[:TOP_N]))

@@ -1,4 +1,4 @@
-"""Import jobs: fetch a playlist, match every track with bounded concurrency, report progress.
+"""Import jobs: fetch a playlist and the library, match every track, report progress.
 
 A finished import can be matched again, and its songs looked up on YouTube.
 """
@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import logging
 import secrets
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -16,13 +17,13 @@ from typing import Any
 
 import httpx
 
+from navidrome.library import Library
 from navidrome.matcher import MatchResult, MatchStatus, match_track
 from navidrome.providers.base import Provider, ProviderError, SourcePlaylist, SourceTrack
 from navidrome.providers.youtube import Extractor, YouTubeRefused
 from navidrome.subsonic import (
     Credentials,
     NavidromeUnavailable,
-    Song,
     SubsonicClient,
     SubsonicError,
 )
@@ -96,6 +97,9 @@ class Job:
     def finished(self) -> bool:
         return self.state in (JobState.DONE, JobState.ERROR)
 
+    def is_running(self) -> bool:
+        return self.task is not None and not self.task.done()
+
     def cancel(self) -> None:
         if self.task and not self.task.done():
             self.task.cancel()
@@ -134,6 +138,9 @@ class ImportJob(Job):
     search: SearchJob | None = None
     # What YouTube had for a row, by its index.
     videos: dict[int, VideoMatch] = field(default_factory=dict)
+
+    def is_running(self) -> bool:
+        return Job.is_running(self) or (self.search is not None and self.search.is_running())
 
     def cancel(self) -> None:
         Job.cancel(self)
@@ -185,7 +192,6 @@ class ImportRunner:
     providers: ProviderFactory
     max_tracks: int
     threshold: float
-    concurrency: int
     extract: Extractor
 
     def start(self, url: str, creds: Credentials) -> ImportJob:
@@ -215,10 +221,19 @@ class ImportRunner:
                 ref = await self.resolve(url)
                 job.source = ref.source.value
                 job.touch()
-                playlist = await self.providers(ref.source).fetch(ref, self.max_tracks)
-                log.info("Read a %s playlist: %d songs", ref.source.value, len(playlist.tracks))
-                self._apply_limit(job, playlist)
-                job.rows = await self._match_all(job, dict(enumerate(playlist.tracks)), creds)
+                # Both take a while, so the library is read while the playlist is.
+                loading = asyncio.create_task(self._load_library(creds))
+                try:
+                    playlist = await self.providers(ref.source).fetch(ref, self.max_tracks)
+                    log.info("Read a %s playlist: %d songs", ref.source.value, len(playlist.tracks))
+                    self._apply_limit(job, playlist)
+                    library = await loading
+                finally:
+                    loading.cancel()
+                    await asyncio.gather(loading, return_exceptions=True)
+                if not len(library):
+                    job.warnings.append("Navidrome shows no songs in your library.")
+                job.rows = await self._match_all(job, dict(enumerate(playlist.tracks)), library)
                 job.state = JobState.DONE
         finally:
             job.touch()
@@ -234,7 +249,8 @@ class ImportRunner:
         try:
             # The review stays usable when this fails, so the import remains "done".
             with self._reported(job, failed=JobState.DONE):
-                for row in await self._match_all(job, open_rows, creds):
+                library = await self._load_library(creds)
+                for row in await self._match_all(job, open_rows, library):
                     job.rows[row.index] = row
                 job.state = JobState.DONE
         finally:
@@ -300,24 +316,22 @@ class ImportRunner:
         job.state = JobState.MATCHING
         job.touch()
 
+    async def _load_library(self, creds: Credentials) -> Library:
+        """Read anew each time: a song that has just been added must be found."""
+        started = time.monotonic()
+        songs = await self.subsonic.all_songs(creds)
+        library = await asyncio.to_thread(Library, songs)
+        log.info("Read a library of %d songs in %.1f s", len(library), time.monotonic() - started)
+        return library
+
     async def _match_all(
-        self, job: ImportJob, tracks: dict[int, SourceTrack], creds: Credentials
+        self, job: ImportJob, tracks: dict[int, SourceTrack], library: Library
     ) -> list[Row]:
-        semaphore = asyncio.Semaphore(self.concurrency)
-
-        found: dict[tuple[str, int], list[Song]] = {}
-
-        async def search(query: str, count: int) -> list[Song]:
-            # Songs by one artist share a search.
-            if (query, count) not in found:
-                found[query, count] = await self.subsonic.search_songs(creds, query, count)
-            return found[query, count]
-
-        async def one(index: int, track: SourceTrack) -> Row:
-            async with semaphore:
-                result = await match_track(track, search, self.threshold)
+        rows = []
+        for index, track in tracks.items():
+            # In a thread, so that the server goes on answering.
+            result = await asyncio.to_thread(match_track, track, library, self.threshold)
+            rows.append(Row(index, track, result))
             job.done += 1
             job.touch()
-            return Row(index, track, result)
-
-        return await asyncio.gather(*(one(i, t) for i, t in tracks.items()))
+        return rows

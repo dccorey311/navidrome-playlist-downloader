@@ -59,6 +59,11 @@ def _finish(text: str) -> str:
     return _SPACES.sub(" ", text).strip()
 
 
+def normalize_text(text: str) -> str:
+    """Comparable words of any text, with nothing left out."""
+    return _finish(fold(text))
+
+
 def strip_featuring(text: str) -> str:
     text = _FEAT_BRACKET.sub("", text)
     return _FEAT_TRAILING.sub("", text).strip()
