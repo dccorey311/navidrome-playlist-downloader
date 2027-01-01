@@ -48,6 +48,7 @@ from navidrome.normalize import (
     search_title,
     search_title_bare,
     strip_clean_label,
+    strip_featuring,
     strip_film_credit,
 )
 from navidrome.providers.base import ProviderError, SourceTrack
@@ -228,7 +229,8 @@ def _same_in_another_script(track: SourceTrack, title: str) -> bool:
     """ "Hug" and "Hug \ud3ec\uc639" are one song; "Hug (Live)" is another recording."""
     if normalize_text(track.title) == normalize_text(title):
         return True
-    wanted = {normalize_text(n) for n in (track.title, *other_script_parts(track.title))} - {""}
+    names = (track.title, strip_featuring(track.title), *other_script_parts(track.title))
+    wanted = {normalize_text(name) for name in names} - {""}
     # What is in brackets can be another song's name: "Gunjou (\u591c)" isn't "\u591c".
     plain = re.sub(r"[\(\[\uff08][^\)\]\uff09]*[\)\]\uff09]", " ", title)
     found = {normalize_text(n) for n in (title, *other_script_parts(title)[:1])}
@@ -255,7 +257,15 @@ def _kinds(track: SourceTrack, *texts: Any) -> frozenset[str]:
 def _other_guests(track: SourceTrack, title: str) -> bool:
     """Whether somebody sings along who isn't on the song: that is another recording of it."""
     known = normalize_text(" ".join([track.title, *track.artists]))
-    return any(normalize_text(name) not in known for name in guests(clean_youtube_title(title)))
+    title = clean_youtube_title(title)
+
+    def on_it(name: str) -> bool:
+        # "\uc544\uc774\uc720(IU)" has the name in both scripts.
+        both = re.search(rf"{re.escape(name)}\s*\(([^()]+)\)", title)
+        names = [normalize_text(name), normalize_text(both[1]) if both else ""]
+        return any(n and n in known for n in names)
+
+    return not all(on_it(name) for name in guests(title))
 
 
 def _must_be_explicit(track: SourceTrack) -> bool:

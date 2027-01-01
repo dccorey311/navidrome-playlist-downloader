@@ -184,6 +184,19 @@ async def test_part_of_a_title_in_another_script_is_not_the_song():
     assert match.status is not MATCHED
 
 
+@pytest.mark.parametrize("wanted", ["seesaw (Feat. IU)", "seesaw"])
+async def test_a_title_and_a_guest_in_two_scripts(wanted):
+    """A real one: Spotify has only the English names."""
+    found = song("x", "삐그덕 (seesaw) (feat. 아이유(IU))", "Crush", album="wonderego", s=181)
+    assert (await find(want(wanted, "Crush", "IU", s=181), found)).status is MATCHED
+
+
+async def test_another_guest_in_two_scripts_is_another_recording():
+    found = song("x", "삐그덕 (seesaw) (feat. 조이(JOY))", "Crush", album="wonderego", s=181)
+    match = await find(want("seesaw (Feat. IU)", "Crush", "IU", s=181), found)
+    assert match.status is not MATCHED
+
+
 @pytest.mark.parametrize("album", ["Karaoke Hits", "A Tribute to Ana", "Sped Up Hits", "The Remixes"])
 async def test_an_album_of_other_versions_is_not_the_song(album):
     match = await find(want("Song", "Ana"), song("x", "Song", "Ana", album=album))
