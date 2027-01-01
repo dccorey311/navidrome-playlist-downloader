@@ -8,13 +8,19 @@ logs in with their own Navidrome account.
 - **Import playlist**: paste a public Spotify or YouTube Music playlist. Its songs are matched
   against the library, you check the matches, and the playlist is created in your account.
   Songs the library lacks can be downloaded; for Spotify they are looked up on YouTube first
-  and you confirm what is downloaded. Only the artist's own upload at the song's length counts as
-  found; live, sped-up, slowed and cover versions are left out. One person imports at a time, and the others see who; it is
-  the next one's turn when they press **Finish**, log out or do nothing for 30 minutes.
+  and you confirm what is downloaded. Only the released track by the artist, with its album and
+  at the song's length, counts as found. Live, sped-up, slowed, karaoke and cover versions are left
+  out unless the playlist has them, and clean versions always are. A song that isn't found says why.
+  One person imports at a time, and the others see who; it is the next one's turn when they press
+  **Finish**, log out or do nothing for 30 minutes. A review and its search survive a restart.
 - **My playlists**: rename, reorder, share, trim or delete your Navidrome playlists.
 
+Every finished song is checked before it is saved: it must have a title, artist, album and one
+square cover, play to its end, and be the song that was chosen. Otherwise it is **held back**, and
+the page shows the reason.
+
 Files are saved as `Artist - Song.mp3` directly in `/downloads`. Sorting them into the library is
-left to another tool such as [beets](https://beets.io). Once Navidrome has them, **Check again**
+left to another tool, such as beets with the script below. Once Navidrome has them, **Check again**
 in the import, or pasting the same link later, finds them.
 
 ## Running it
@@ -47,6 +53,23 @@ internet.
 YouTube sometimes answers "confirm you're not a bot". Uploading a `cookies.txt` in the Download
 tab usually helps. yt-dlp is updated by a daily job, which also builds a new image; pull it to
 stay current.
+
+## Sorting with beets
+
+[`beets/sort_songs.py`](beets/sort_songs.py) moves finished songs into the library with
+[beets](https://beets.io). It runs in the beets container, started by
+[`beets/watch.sh`](beets/watch.sh); put both in the folder with beets' `config.yaml`. The download
+folder is `/Downloads` there and the library `/Music`. It needs the `lyrics` plugin.
+
+- A song is taken once it hasn't changed for two minutes, and checked again, also when it was put
+  there by hand. With ffmpeg in the container, it is played through as well.
+- beets moves it and adds lyrics. It looks nothing up on MusicBrainz, which has turned songs into
+  other versions of themselves.
+- A song that fails, or that the library has already, goes to the hidden folder `.held` in the
+  download folder, with the reason in a `.json` file next to it. The page shows that reason too. To
+  try it again, move the song back. Nothing empties `.held` by itself.
+- After a power cut it goes on where it was, without losing or doubling a song.
+- If there is a `genres.py` next to it, that is run with `--apply` after new songs.
 
 ## Development
 

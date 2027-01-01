@@ -37,6 +37,7 @@ from feeds import (
 )
 from naming import OUTPUT_TEMPLATE, AlreadyDownloaded, NameClaims, SongNamePreProcessor, clip_label
 from navidrome.providers.youtube import is_refusal
+from held_songs import held_songs
 from song_check import AtomicMovePP, HeldBack, SongCheckPP, SongGatePP, SquareCoverPP
 from url_guard import validate_url, install_socket_guard, download_proxies
 import ffmpeg_guard  # noqa: F401 -- importing it puts ffmpeg's connections behind the guard
@@ -212,6 +213,7 @@ _RETRY_SLEEP_MAX_SECONDS = 60
 
 # How long the other songs wait for a retry once YouTube has refused one.
 _REFUSED_PAUSE_SECONDS = 600
+_HELD_SONGS_SECONDS = 20
 _NOT_TRIED_MSG = (
     "YouTube is refusing downloads right now, so this song wasn't tried. "
     "Nothing is wrong with it: retry in an hour or so.")
@@ -568,6 +570,7 @@ _DOWNLOAD_INFO_DEFAULTS: dict[str, Any] = {
     "subtitle_mode": "prefer_manual",
     "ytdl_options_overrides": {},
     "wanted": [],
+    "held_as": None,
     "entry": None,
     "subtitle_files": [],
     "chapter_files": [],
@@ -673,6 +676,7 @@ class DownloadInfo:
         self.audio_tags = audio_tags
         self.video_password = video_password
         self.wanted = list(wanted)
+        self.held_as = None  # the file in .held, when beets' script held it back
         self.chapter_template = chapter_template
         self.subtitle_language = subtitle_language
         self.subtitle_mode = subtitle_mode
@@ -708,7 +712,7 @@ class DownloadInfo:
     # internally to derive the primary caption ``filename``, and
     # ``video_password`` is a secret supplied by the user that must never
     # reach browser clients (Socket.IO broadcasts, /history, etc.).
-    _PUBLIC_EXCLUDED_FIELDS = ("entry", "subtitle_files", "video_password", "wanted")
+    _PUBLIC_EXCLUDED_FIELDS = ("entry", "subtitle_files", "video_password", "wanted", "held_as")
 
     def to_public_dict(self) -> dict:
         """Return the client-facing view, omitting server-only/bulky fields."""
@@ -798,6 +802,7 @@ _PERSISTED_DOWNLOAD_FIELDS = (
     "status",
     "timestamp",
     "wanted",
+    "held_as",
     "error",
     "msg",
     "filename",
@@ -1577,6 +1582,7 @@ class DownloadQueue:
             thread_name_prefix="dl",
         )
         self.done.load()
+        self._held_noted = set()  # files in .held that were looked at
         # File names claimed by running downloads; empty at every start.
         self._claims_dir = tempfile.mkdtemp(prefix='playlist-downloader-names-')
         shutil.rmtree(os.path.join(self.config.TEMP_DIR, WORKING_DIR_NAME), ignore_errors=True)
@@ -1636,6 +1642,34 @@ class DownloadQueue:
         self._start_live_monitor()
         bg_tasks.create_task(self.__import_queue(), name="import_queue")
         bg_tasks.create_task(self.__import_pending(), name="import_pending")
+        bg_tasks.create_task(self._watch_held_songs(), name="held_songs")
+
+    async def _watch_held_songs(self):
+        while True:
+            try:
+                await self.note_held_songs()
+            except Exception:
+                log.exception("Could not look for songs that were held back")
+            await asyncio.sleep(_HELD_SONGS_SECONDS)
+
+    async def note_held_songs(self):
+        """Turn finished downloads that beets' script held back into failed ones, with its reason."""
+        songs = await asyncio.get_running_loop().run_in_executor(None, held_songs, self.config.DOWNLOAD_DIR)
+        for song in songs:
+            if song.kept_as in self._held_noted:
+                continue
+            self._held_noted.add(song.kept_as)
+            of_name = [d for _, d in self.done.items()
+                       if d.info.status == 'finished' and d.info.filename == song.file
+                       and d.info.timestamp < song.time * 1e9]
+            if not of_name or any(d.info.held_as == song.kept_as for _, d in self.done.items()):
+                continue
+            download = max(of_name, key=lambda d: d.info.timestamp)
+            info = download.info
+            info.status, info.msg, info.held_as = 'error', f'Held back: {song.reason}', song.kept_as
+            info.filename = info.size = None
+            await self.done.put(download, must_save=False)
+            await self.notifier.completed(info)
 
     def _start_live_monitor(self) -> None:
         if self._live_monitor_task is not None and not self._live_monitor_task.done():

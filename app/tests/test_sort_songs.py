@@ -1,0 +1,237 @@
+"""beets/sort_songs.py, which runs on the server next to the app, with a stand-in for beets."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from mutagen.id3 import ID3
+
+from tests.test_song_check import check, needs_ffmpeg, parts, song  # noqa: F401
+
+ROOT = Path(__file__).parents[2]
+spec = importlib.util.spec_from_file_location("sort_songs", ROOT / "beets/sort_songs.py")
+sort_songs = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sort_songs)
+
+pytestmark = needs_ffmpeg
+STEPS = ["before the copy", "half a copy", "copied", "before the database", "lyrics"]
+
+
+class Server:
+    """A download folder, a library and beets."""
+
+    def __init__(self, folder: Path, make) -> None:
+        self.make = make
+        self.downloads, self.library = folder / "Review", folder / "Library"
+        self.downloads.mkdir()
+        self.library.mkdir()
+        self.state = folder / "beets.json"
+        self.tell()
+        self.log: list[str] = []
+        self.restart()
+
+    def restart(self) -> None:
+        fake = Path(__file__).with_name("fake_beet.py")
+        self.sorter = sort_songs.Sorter(
+            self.downloads, self.library, [sys.executable, str(fake), str(self.state)], self.log.append)
+
+    def tell(self, **more) -> None:
+        known = json.loads(self.state.read_text("utf-8")) if self.state.exists() else {}
+        self.state.write_text(json.dumps({**known, "library": str(self.library), **more}), "utf-8")
+
+    def put(self, name="a.mp3", *pictures, **tags) -> Path:
+        path = self.downloads / name
+        path.parent.mkdir(exist_ok=True)
+        self.make(*pictures, **tags).replace(path)
+        return path
+
+    def run(self) -> bool:
+        return self.sorter.once()
+
+    def songs(self) -> list[str]:
+        return sorted(p.relative_to(self.library).as_posix() for p in self.library.rglob("*") if p.is_file())
+
+    def listed(self) -> list[str]:
+        known = json.loads(self.state.read_text("utf-8")).get("songs", {})
+        return sorted(Path(s[0]).relative_to(self.library).as_posix() for s in known.values())
+
+    def held(self) -> dict[str, str]:
+        notes = [json.loads(p.read_text("utf-8")) for p in (self.downloads / ".held").glob("*.json")]
+        assert all((self.downloads / ".held" / note["kept_as"]).exists() for note in notes)
+        return {note["kept_as"]: note["reason"] for note in notes}
+
+    def left(self) -> list[str]:
+        """Everything that is still waiting, also out of sight."""
+        return [p.name for p in self.downloads.rglob("*") if p.is_file() and ".held" not in p.parts]
+
+
+@pytest.fixture
+def server(tmp_path, song, monkeypatch) -> Server:  # noqa: F811
+    monkeypatch.setattr(sort_songs, "QUIET_S", 0)
+    return Server(tmp_path, song)
+
+
+ONE = "Ana/Singles/Ana - Song.mp3"
+
+
+def test_a_good_song_is_sorted_with_its_lyrics(server):
+    server.put()
+    assert server.run() is True
+    assert server.songs() == server.listed() == [ONE]
+    assert ID3(server.library / ONE).getall("USLT")
+    assert server.left() == [] and server.held() == {}
+    assert server.run() is False
+
+
+def test_songs_that_must_not_get_in_are_held_with_the_reason(server):
+    server.put("no album.mp3", album=None)
+    server.put("wide.mp3", "wide")
+    server.put("text.mp3").write_bytes(b"not a song")
+    server.put("good.mp3")
+    assert server.run() is True
+    assert server.songs() == [ONE]
+    held = server.held()
+    assert "no album" in held["no album.mp3"] and "square" in held["wide.mp3"]
+    assert "tags" in held["text.mp3"]
+    # Nothing is tried over and over.
+    assert server.left() == [] and server.run() is False
+
+
+@pytest.mark.parametrize("tags, pictures", [
+    ({}, ["square"]), ({}, ["almost"]), ({}, ["wide"]), ({}, ["small"]), ({}, ["old"]),
+    ({}, ["square", "square"]), ({"title": None}, []), ({"artist": " "}, []),
+    ({"album": "[Unknown Album]"}, []), ({"album": "Unknown Pleasures"}, []), ({"album": "\u200b"}, []),
+])
+def test_it_judges_like_the_app(song, tags, pictures):  # noqa: F811
+    path = song(*pictures, **tags)
+    ffmpeg = sort_songs.shutil.which("ffmpeg")
+    assert sort_songs.problem_with(path, ffmpeg) == check(path)
+
+
+def test_a_song_that_was_cut_off_is_held(server, song):  # noqa: F811
+    path = server.put()
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) - 64_000])
+    server.run()
+    assert "a part is missing" in server.held()["a.mp3"] and server.songs() == []
+
+
+@pytest.mark.parametrize("step", STEPS)
+def test_a_power_cut_loses_and_doubles_nothing(server, step):
+    server.put()
+    server.tell(kill=step)
+    try:
+        server.run()
+    except sort_songs.BeetsFailed:
+        assert step != "lyrics"
+    server.restart()
+    server.run()
+    assert server.songs() == server.listed() == [ONE]
+    assert server.left() == [] and server.held() == {}
+
+
+def test_a_song_that_is_there_already_is_not_doubled(server):
+    server.put(title="One Kiss", artist="Calvin Harris, Dua Lipa")
+    server.run()
+    server.put("b.mp3", title="One Kiss", artist="Calvin Harris & Dua Lipa", album="Hits")
+    server.put("live.mp3", title="One Kiss", artist="Calvin Harris, Dua Lipa", album="Live at Home")
+    server.put("other.mp3", title="One Kiss", artist="Calvin Harris")
+    server.run()
+    assert list(server.held()) == ["b.mp3"]
+    assert "in your library already: " in server.held()["b.mp3"]
+    assert len(server.songs()) == 3
+
+
+def test_a_song_whose_file_was_deleted_can_come_back(server):
+    server.put()
+    server.put("b.mp3", title="Other")
+    server.run()
+    (server.library / ONE).unlink()
+    server.put()
+    server.run()
+    assert ONE in server.songs() and server.listed() == server.songs()
+
+
+def test_an_absent_library_disk_makes_beets_forget_nothing(server):
+    server.put()
+    server.run()
+    (server.library / ONE).unlink()
+    server.put()
+    server.run()
+    assert not any(call[0] == "remove" for call in json.loads(server.state.read_text())["calls"])
+
+
+def test_what_beets_renames_is_taken_back(server):
+    server.tell(rename="Song (Live)")
+    server.put()
+    assert server.run() is False
+    assert "changed its name" in server.held()["a.mp3"]
+    assert server.songs() == server.listed() == []
+
+
+def test_when_beets_fails_the_song_waits_and_then_makes_way(server):
+    server.tell(fail="import")
+    server.put()
+    for _ in range(2):
+        with pytest.raises(sort_songs.BeetsFailed):
+            server.run()
+        assert server.held() == {} and "a.mp3" in server.left()
+    server.run()
+    assert "database is locked" in server.held()["a.mp3"]
+    server.tell(fail="lyrics")
+    server.put("b.mp3")
+    assert server.run() is True and server.songs() == [ONE]
+
+
+def test_one_file_that_cannot_be_moved_does_not_stop_the_others(server, monkeypatch):
+    server.put("stuck.mp3", title="Stuck")
+    server.put()
+    real = sort_songs.os.replace
+
+    def replace(old, new):
+        if Path(old).name == "stuck.mp3":
+            raise PermissionError("in use")
+        real(old, new)
+
+    monkeypatch.setattr(sort_songs.os, "replace", replace)
+    assert server.run() is True
+    assert server.songs() == [ONE] and server.left() == ["stuck.mp3"]
+
+
+def test_only_complete_visible_songs_are_taken(server, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(sort_songs, "QUIET_S", 120)
+    monkeypatch.setattr(sort_songs.time, "monotonic", lambda: now[0])
+    path = server.put()
+    server.put("folder/b.mp3")
+    server.put(".downloading/c.mp3")
+    server.put(".hidden.mp3")
+    (server.downloads / "cover.jpg").write_bytes(b"x")
+    assert server.sorter.ready() == []
+    now[0] += 100
+    with open(path, "ab") as file:
+        file.write(b"more")
+    assert server.sorter.ready() == []
+    now[0] += 100
+    assert [p.name for p in server.sorter.ready()] == ["b.mp3"]
+    now[0] += 30
+    assert {p.name for p in server.sorter.ready()} == {"a.mp3", "b.mp3"}
+
+
+def test_odd_names(server):
+    names = {"AC⧸DC - T.N.T..mp3": "T.N.T.", "-dash.mp3": "夜に駆ける", "$uicide [x] ~.mp3": "!!!"}
+    for name, title in names.items():
+        server.put(name, title=title)
+    server.run()
+    assert len(server.songs()) == 3 and server.held() == {}
+
+
+def test_two_held_songs_of_one_name_are_both_kept(server):
+    for _ in range(2):
+        server.put(album=None)
+        server.run()
+    assert sorted(server.held()) == ["a (2).mp3", "a.mp3"]
