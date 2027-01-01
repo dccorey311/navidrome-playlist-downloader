@@ -488,6 +488,8 @@ describe('ImportTabComponent', () => {
     expect(rows()[2].querySelector('.video input[type=checkbox]')).toBeNull();
     expect(rows()[2].querySelector('[aria-label="Download =Three now"]')).toBeNull();
     expect(starting('Download selected (0)').disabled).toBe(true);
+    expect(text()).toContain('0 found, 1 unsure, 2 not found.');
+    expect(filters()).toContain('Unsure on YouTube (1)');
   });
 
   it('offers songs again that YouTube gave no answer for', () => {

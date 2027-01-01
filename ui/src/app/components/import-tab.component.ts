@@ -185,7 +185,8 @@ export class ImportTabComponent {
   readonly cancelling = signal(false);
   readonly searched = computed(() => {
     const found = this.rows().filter((row) => row.video);
-    const count = (status: VideoMatch['status']) => found.filter((row) => row.video!.status === status).length;
+    const count = (status: VideoMatch['status']) =>
+      found.filter((row) => this.searchResult(row) === status).length;
     return found.length
       ? {
           found: count('matched'),
@@ -424,7 +425,13 @@ export class ImportTabComponent {
 
   /** YouTube has something, but somebody has to say whether it's the song. */
   private isUnsure(row: ReviewRow): boolean {
-    return row.video?.status === 'uncertain' && this.isOpen(row);
+    return !!row.video && this.searchResult(row) === 'uncertain' && this.isOpen(row);
+  }
+
+  /** Songs that YouTube only has without an album or cover are as good as not found. */
+  searchResult(row: ReviewRow): VideoMatch['status'] {
+    const status = row.video!.status;
+    return status === 'uncertain' && !hasVideo(row) ? 'missing' : status;
   }
 
   readonly hasVideo = hasVideo;

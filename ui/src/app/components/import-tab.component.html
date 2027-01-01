@@ -251,12 +251,12 @@
                         Download
                       </label>
                     }
-                    <span class="status {{ video.status }}">{{ videoStatus[video.status] }}</span>
+                    <span class="status {{ searchResult(row) }}">{{ videoStatus[searchResult(row)] }}</span>
                     @if (video.reason) {
                       <span class="sub reason">{{ video.reason }}</span>
                     }
                     @if (video.choices.length) {
-                      <div class="choices">
+                      <div class="choices" [class.several]="video.choices.length > 1">
                         @for (choice of video.choices; track choice.id; let i = $index) {
                           <div>
                             @if (video.choices.length === 1 && !choice.problem) {
