@@ -118,7 +118,6 @@ async def test_a_clear_match_is_found(youtube):
         "score": 1.0, "url": "https://www.youtube.com/watch?v=good",
     }
     assert youtube.calls == [
-        "ytsearch10:Ana Ruiz Slow Weather",
         "https://music.youtube.com/search?q=Ana+Ruiz+Slow+Weather#songs",
         "https://www.youtube.com/watch?v=good",
     ]
@@ -126,7 +125,7 @@ async def test_a_clear_match_is_found(youtube):
 
 async def test_the_query_is_url_encoded(youtube):
     await find(youtube, SourceTrack("Rock & Röll #1", ["AC/DC"]))
-    assert "q=AC%2FDC+Rock+%26+R%C3%B6ll+%231#songs" in youtube.calls[1]
+    assert "q=AC%2FDC+Rock+%26+R%C3%B6ll+%231#songs" in youtube.calls[0]
 
 
 def looked_up(youtube: FakeYouTube) -> list[str]:
@@ -143,12 +142,13 @@ async def test_only_the_first_three_results_are_looked_up(youtube):
 
 
 async def test_nothing_more_is_looked_up_after_a_clear_match(youtube):
-    youtube.add("Ana Ruiz Slow Weather", *(video(f"v{i}", "Slow Weather", "Ana Ruiz") for i in range(3)))
+    songs = (video(f"v{i}", "Slow Weather", "Ana Ruiz", album="Harbor") for i in range(3))
+    youtube.add("Ana Ruiz Slow Weather", *songs)
     assert (await find(youtube)).status is MatchStatus.MATCHED
     assert looked_up(youtube) == ["v0"]
 
 
-async def test_the_artists_own_video_needs_one_request(youtube):
+async def test_the_artists_own_video_needs_no_look(youtube):
     query = "Ana Ruiz Slow Weather"
     youtube.add(
         query,
@@ -158,7 +158,43 @@ async def test_the_artists_own_video_needs_one_request(youtube):
     )
     match = await find(youtube)
     assert match.status is MatchStatus.MATCHED and match.choices[0].id == "own"
-    assert youtube.calls == [f"ytsearch10:{query}"]
+    assert looked_up(youtube) == []
+
+
+async def test_the_released_track_beats_the_artists_music_video(youtube):
+    """A video has no album and a widescreen cover: "[Unknown Album]" in the library."""
+    query = "Ana Ruiz Slow Weather"
+    clip = video("clip", "Ana Ruiz - Slow Weather (Official Video)", "Ana Ruiz",
+                 channel_is_verified=True, **UNTAGGED)
+    youtube.add(query, clip, plain=True)
+    youtube.add(query, video("song", "Slow Weather", "Ana Ruiz", album="Harbor"))
+    match = await find(youtube)
+    assert match.status is MatchStatus.MATCHED and [c.id for c in match.choices] == ["song"]
+
+
+async def test_a_song_with_an_album_beats_one_without(youtube):
+    youtube.add(
+        "Ana Ruiz Slow Weather",
+        video("clip", "Slow Weather", "Ana Ruiz", channel_is_verified=True),
+        video("song", "Slow Weather", "Ana Ruiz", album="Harbor"),
+    )
+    assert [c.id for c in (await find(youtube)).choices] == ["song"]
+
+
+async def test_somebody_elses_sped_up_remix_is_never_the_song(youtube):
+    """What "Cake By The Ocean" by DNCE was once taken for."""
+    track = SourceTrack("Cake By The Ocean", ["DNCE"], None, 219_000)
+    remix = video(
+        "remix", "Cake By The Ocean (Techno Sped Up)", "SPEDA", 131, album="Cake By The Ocean",
+        artists=["SPEDA", "Fast Error404", "DNCE -"],
+    )
+    for plain in (True, False):
+        youtube.add("DNCE Cake By The Ocean", remix, plain=plain)
+    assert (await find(youtube, track)).status is MatchStatus.MISSING
+
+    youtube.add("DNCE Cake By The Ocean", remix, video("own", "Cake By The Ocean", "DNCE", 219,
+                                                       album="SWAAY"))
+    assert [c.id for c in (await find(youtube, track)).choices] == ["own"]
 
 
 @pytest.mark.parametrize(

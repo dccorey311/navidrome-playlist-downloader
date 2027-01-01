@@ -1,7 +1,9 @@
 """Finds a song on YouTube and scores the results like library songs.
 
-A search is one quick request; looking a single video up takes several seconds. Most songs
-are therefore settled by what the search itself says, and videos are only looked up for the rest.
+A search is one quick request; looking a single video up takes several seconds. Only a look
+shows the album, though, and a video without one reaches the library as "[Unknown Album]" with a
+widescreen picture for a cover. So YouTube Music's songs are looked up first, and the artist's
+video is taken, by what the search itself says, only when none of them is the released track.
 """
 
 from __future__ import annotations
@@ -110,6 +112,7 @@ class _Upload:
     found: ScoredCandidate
     uploader: Uploader
     certain: bool
+    released: bool  # the track of an album or single, not a video of the song
     lyrics: bool  # somebody else's lyric video
     order: tuple[Any, ...]  # best first
 
@@ -212,9 +215,11 @@ def _judge(track: SourceTrack, entry: dict[str, Any], threshold: float) -> _Uplo
         and artist >= MIN_ARTIST
         and score >= threshold
     )
+    released = bool(str(entry.get("album") or "").strip())
     lyrics = uploader is Uploader.SOMEBODY and bool(_LYRICS.search(f"{words} {channel}".lower()))
     order = (
         not certain,
+        not (certain and released),
         -uploader,
         lyrics,
         not exact,
@@ -222,11 +227,11 @@ def _judge(track: SourceTrack, entry: dict[str, Any], threshold: float) -> _Uplo
         -score,
         -(length or 0),
     )
-    return _Upload(entry, ScoredCandidate(song, score), uploader, certain, lyrics, order)
+    return _Upload(entry, ScoredCandidate(song, score), uploader, certain, released, lyrics, order)
 
 
 async def find_videos(track: SourceTrack, extract: Extractor, threshold: float) -> VideoMatch:
-    """Look *track* up on YouTube, then on YouTube Music if the artist's own video isn't there.
+    """Look *track* up on YouTube Music, and on YouTube if the released track isn't there.
 
     Only the artist's own upload of the very recording is ``matched``. Other uploads of it are
     ``uncertain``, and other recordings (live, sped up, covers...) are left out.
@@ -251,10 +256,6 @@ async def find_videos(track: SourceTrack, extract: Extractor, threshold: float) 
         judged = (_judge(track, entry, threshold) for entry in entries)
         return sorted((u for u in judged if u), key=lambda upload: upload.order)
 
-    results = judge(await search(f"ytsearch{RESULTS}:{query}"))
-    if results and results[0].certain and results[0].uploader is Uploader.ARTIST:
-        return VideoMatch(MatchStatus.MATCHED, (_video(results[0]),))
-
     # Results of YouTube Music have nothing but a title, so these have to be looked up.
     music = await search(f"https://music.youtube.com/search?q={quote_plus(query)}#songs")
     allowed = _allowed(_kinds(track, track.title))
@@ -269,12 +270,25 @@ async def find_videos(track: SourceTrack, extract: Extractor, threshold: float) 
 
     looked_up: dict[str, dict[str, Any]] = {}
     uploads: list[_Upload] = []
-    for ids in (songs, [upload.found.song.id for upload in results]):
-        for video_id in [i for i in dict.fromkeys(ids) if i not in looked_up][:LOOKUPS]:
-            looked_up[video_id] = await get(watch_url(video_id), VIDEO_OPTIONS)
-            uploads = judge(list(looked_up.values()))
-            if uploads and uploads[0].certain:
-                return VideoMatch(MatchStatus.MATCHED, (_video(uploads[0]),))
+    for video_id in list(dict.fromkeys(songs))[:LOOKUPS]:
+        looked_up[video_id] = await get(watch_url(video_id), VIDEO_OPTIONS)
+        uploads = judge(list(looked_up.values()))
+        if uploads and uploads[0].certain and uploads[0].released:
+            return VideoMatch(MatchStatus.MATCHED, (_video(uploads[0]),))
+
+    # No released track. The artist's own upload will do, and needs no look.
+    if uploads and uploads[0].certain:
+        return VideoMatch(MatchStatus.MATCHED, (_video(uploads[0]),))
+    results = judge(await search(f"ytsearch{RESULTS}:{query}"))
+    if results and results[0].certain and results[0].uploader is Uploader.ARTIST:
+        return VideoMatch(MatchStatus.MATCHED, (_video(results[0]),))
+
+    found = [upload.found.song.id for upload in results]
+    for video_id in [i for i in found if i not in looked_up][:LOOKUPS]:
+        looked_up[video_id] = await get(watch_url(video_id), VIDEO_OPTIONS)
+        uploads = judge(list(looked_up.values()))
+        if uploads and uploads[0].certain:
+            return VideoMatch(MatchStatus.MATCHED, (_video(uploads[0]),))
 
     # Other people's lyric videos are a last resort.
     choices = [u for u in uploads if not u.lyrics] or uploads
