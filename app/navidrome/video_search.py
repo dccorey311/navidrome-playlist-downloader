@@ -385,7 +385,9 @@ def _plain(track: SourceTrack) -> SourceTrack:
     return replace(track, title=strip_clean_label(track.title))
 
 
-async def find_videos(source: SourceTrack, extract: Extractor, threshold: float) -> VideoMatch:
+async def find_videos(
+    source: SourceTrack, extract: Extractor, threshold: float, *, own: str | None = None
+) -> VideoMatch:
     """Look a song up on YouTube Music, and on YouTube if the released track isn't there.
 
     Only the released track of the very recording is ``matched``. Other uploads of it are
@@ -393,6 +395,9 @@ async def find_videos(source: SourceTrack, extract: Extractor, threshold: float)
 
     Only :class:`YouTubeRefused` is raised. After any other failed request a song that isn't
     found is ``unchecked``.
+
+    *own* is the video of a YouTube playlist itself. It is taken if it is a released track,
+    unless it is a clean version.
     """
     track = _plain(source)
     must_be_explicit = _must_be_explicit(source)
@@ -401,6 +406,7 @@ async def find_videos(source: SourceTrack, extract: Extractor, threshold: float)
     seen: list[dict[str, Any]] = []  # all that was listed
     looked_up: dict[str, dict[str, Any]] = {}
     uploads: list[_Upload] = []
+    playlist_video: dict[str, Any] | None = None
 
     async def get(url: str, options: dict[str, Any]) -> dict[str, Any]:
         nonlocal failed
@@ -445,11 +451,22 @@ async def find_videos(source: SourceTrack, extract: Extractor, threshold: float)
         listed = await search(f"https://music.youtube.com/search?q={quote_plus(words)}#songs")
         seen.extend(listed)
         must_be_explicit = must_be_explicit or _has_explicit_twin(track, seen)
+        if playlist_video:
+            marked = any(e["id"] == own and e.get("explicit") is True for e in seen)
+            if marked or not must_be_explicit:
+                return VideoMatch(MatchStatus.MATCHED, (_playlist_video(playlist_video),))
         known = [_as_listed(e) for e in listed if e.get("artists")]
         # Without the artists there is only the title to go by.
         unknown = [e for e in listed if not e.get("artists") and _may_be(track, e)]
         unknown.sort(key=lambda e: _unlike(track, str(e.get("title") or "")))
         return await look([upload.entry for upload in judge(known)] + unknown)
+
+    if own and (video := await get(watch_url(own), VIDEO_OPTIONS)):
+        released = str(video.get("album") or "").strip() and _has_cover(video)
+        if released and not _is_clean(video, must_be_explicit=False):
+            playlist_video = {**video, "id": own}
+            names = [str(a) for a in video.get("artists") or []] or track.artists
+            track = replace(track, title=str(video.get("track") or track.title), artists=names)
 
     queries = _queries(track)
     for query in queries:
@@ -468,6 +485,12 @@ async def find_videos(source: SourceTrack, extract: Extractor, threshold: float)
     else:
         status, reason = MatchStatus.MISSING, _REASONS[max(whys)]
     return VideoMatch(status, tuple(_video(upload) for upload in choices[:TOP_N]), reason)
+
+
+def _playlist_video(video: dict[str, Any]) -> Video:
+    title, channel = str(video.get("title") or ""), str(video.get("channel") or "")
+    duration = video.get("duration")
+    return Video(str(video["id"]), title, channel, duration and round(duration), 1.0)
 
 
 def _queries(track: SourceTrack) -> list[str]:

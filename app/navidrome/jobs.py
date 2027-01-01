@@ -35,7 +35,7 @@ from navidrome.urls import (
     parse_playlist_url,
     resolve_spotify_short_link,
 )
-from navidrome.video_search import VideoMatch, find_videos
+from navidrome.video_search import UNREAD, VideoMatch, find_videos
 
 log = logging.getLogger(__name__)
 
@@ -80,9 +80,11 @@ class Job:
     version: int = 0
     task: asyncio.Task[None] | None = None
     _changed: asyncio.Event = field(default_factory=asyncio.Event)
+    _changed_at: float = field(default_factory=time.monotonic)
 
     def touch(self) -> None:
         self.version += 1
+        self._changed_at = time.monotonic()
         self._changed.set()
         self._changed = asyncio.Event()
 
@@ -99,6 +101,9 @@ class Job:
 
     def is_running(self) -> bool:
         return self.task is not None and not self.task.done()
+
+    def last_change(self) -> float:
+        return self._changed_at
 
     def cancel(self) -> None:
         if self.task and not self.task.done():
@@ -120,12 +125,16 @@ class SearchJob(Job):
     """Looking up some of an import's songs on YouTube. The results go to the import."""
 
     state: JobState = JobState.SEARCHING
+    stopped: bool = False  # by the user, before all songs were looked up
 
     def cancel(self) -> None:
         if not self.finished:
             Job.cancel(self)
-            self.state = JobState.DONE
+            self.state, self.stopped = JobState.DONE, True
             self.touch()
+
+    def progress(self) -> dict[str, Any]:
+        return {**Job.progress(self), "stopped": self.stopped}
 
 
 @dataclass(slots=True, kw_only=True)
@@ -138,6 +147,12 @@ class ImportJob(Job):
     search: SearchJob | None = None
     # What YouTube had for a row, by its index.
     videos: dict[int, VideoMatch] = field(default_factory=dict)
+    # The video that was sent to the download queue for a row, by its index.
+    downloads: dict[int, str] = field(default_factory=dict)
+    created: float = field(default_factory=time.time)
+
+    def last_change(self) -> float:
+        return max(Job.last_change(self), self.search.last_change() if self.search else 0.0)
 
     def is_running(self) -> bool:
         return Job.is_running(self) or (self.search is not None and self.search.is_running())
@@ -154,11 +169,18 @@ class ImportJob(Job):
         """The videos that may be downloaded for a row: its own, or those a search found."""
         if index >= len(self.rows):
             return set()
-        if self.source == Source.YOUTUBE:
-            own = self.rows[index].source.source_id
-            return {own} if own else set()
         found = self.videos.get(index)
-        return {video.id for video in found.choices} if found else set()
+        ids = {video.id for video in found.choices if not video.problem} if found else set()
+        own = self.rows[index].source.source_id
+        if self.source == Source.YOUTUBE and own and not found:
+            ids.add(own)
+        return ids
+
+    def wanted(self, index: int, video_id: str) -> dict[str, Any]:
+        """The song of a row as the download checks it against the video."""
+        found = self.videos.get(index)
+        titles = [v.listed_title for v in found.choices if v.id == video_id] if found else []
+        return {**self.rows[index].source.to_public(), "listed_title": "".join(titles[:1])}
 
     def progress(self) -> dict[str, Any]:
         return {
@@ -172,6 +194,7 @@ class ImportJob(Job):
         data = self.progress()
         if self.state is JobState.DONE:
             data["rows"] = [r.to_public() for r in self.rows]
+            data["downloads"] = {str(i): video_id for i, video_id in self.downloads.items()}
         return data
 
     def search_to_public(self) -> dict[str, Any]:
@@ -193,6 +216,10 @@ class ImportRunner:
     max_tracks: int
     threshold: float
     extract: Extractor
+    # Of all searches together: YouTube sees one server, whoever asks.
+    _searching: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(VIDEO_SEARCH_CONCURRENCY)
+    )
 
     def start(self, url: str, creds: Credentials) -> ImportJob:
         job = ImportJob()
@@ -257,25 +284,29 @@ class ImportRunner:
             job.touch()
 
     async def _search_videos(self, job: ImportJob, search: SearchJob, rows: list[Row]) -> None:
-        semaphore = asyncio.Semaphore(VIDEO_SEARCH_CONCURRENCY)
-
         async def one(row: Row) -> None:
-            async with semaphore:
-                job.videos[row.index] = await find_videos(row.source, self.extract, self.threshold)
+            async with self._searching:
+                if search.error:
+                    return  # not searched: no result, so the page offers it again
+                own = row.source.source_id if job.source == Source.YOUTUBE else None
+                try:
+                    match = await find_videos(row.source, self.extract, self.threshold, own=own)
+                except YouTubeRefused as exc:
+                    # Songs that are being looked up right now still end normally.
+                    search.error = str(exc)
+                    search.touch()
+                    return
+                except Exception:
+                    log.exception("Could not search for song %d", row.index)
+                    match = VideoMatch(MatchStatus.UNCHECKED, (), UNREAD)
+            job.videos[row.index] = match
             search.done += 1
             search.touch()
 
         try:
-            # Leaving the group cancels the songs that are still waiting.
-            async with asyncio.TaskGroup() as group:
-                for row in rows:
-                    group.create_task(one(row))
-        except* YouTubeRefused as refused:
-            search.error = str(refused.exceptions[0])
-            log.warning("Stopped a search after %d of %d songs", search.done, search.total)
-        except* Exception:
-            log.exception("video search failed")
-            search.error = "Something went wrong during the search."
+            await asyncio.gather(*(one(row) for row in rows))
+            if search.error:
+                log.warning("Stopped a search after %d of %d songs", search.done, search.total)
         finally:
             search.state = JobState.DONE
             search.touch()

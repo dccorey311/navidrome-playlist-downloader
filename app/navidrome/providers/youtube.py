@@ -33,6 +33,10 @@ REFUSED_MSG = (
     "YouTube is refusing requests from this server right now. "
     "Nothing is wrong with the songs: try again in an hour or so."
 )
+BAD_COOKIES_MSG = (
+    "The uploaded YouTube cookies can't be read. Upload them again or delete them, "
+    "in the Download tab."
+)
 # What yt-dlp reports when YouTube turns the server away, whatever the video.
 _REFUSAL_SIGNS = (
     "http error 429",
@@ -163,6 +167,8 @@ def ytdlp_extract(
         if is_refusal(str(exc)):
             raise YouTubeRefused(REFUSED_MSG) from exc
         words = str(exc).lower()
+        if isinstance(exc, yt_dlp.cookies.CookieLoadError) or "cookies" in words.split(":")[0]:
+            raise ProviderError(BAD_COOKIES_MSG) from exc
         raise ProviderError(
             "This YouTube playlist couldn't be read. It may be private, deleted or region-locked.",
             needs_login=any(re.search(rf"\b{sign}\b", words) for sign in _LOGIN_SIGNS),

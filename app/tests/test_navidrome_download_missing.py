@@ -7,7 +7,7 @@ import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -435,12 +435,11 @@ class Page:
             await asyncio.sleep(0.01)
         raise AssertionError("search did not finish")
 
-    async def queued(self, count: int) -> list:
-        for _ in range(200):
-            if self.queue.await_count >= count:
-                break
-            await asyncio.sleep(0.01)
-        return self.queue.await_args_list
+    def queued(self) -> list[dict[str, Any]]:
+        return [song for sent in self.queue.await_args_list for song in sent.args[0]]
+
+    def queued_ids(self) -> list[str]:
+        return [song["id"] for song in self.queued()]
 
 
 @asynccontextmanager
@@ -483,25 +482,29 @@ async def test_a_youtube_playlist_queues_its_own_videos(youtube):
         ]
         reply = await p.post("download", {"songs": missing})
         assert (reply.status, reply.json()) == (200, {"queued": 2})
-        assert await p.queued(2) == [
-            call("https://www.youtube.com/watch?v=id-One"),
-            call("https://www.youtube.com/watch?v=id-Two"),
-        ]
+        # In one go, so that a restart can't lose some of them.
+        assert p.queue.await_count == 1
+        assert p.queued()[0] == {
+            "url": "https://www.youtube.com/watch?v=id-One", "id": "id-One",
+            "title": "Nobody - One", "duration": 200, "wanted": [],
+        }
+        assert p.queued_ids() == ["id-One", "id-Two"]
         # An uncertain row has its own button.
         reply = await p.post("download", {"songs": [{"index": 1, "video_id": "titan"}]})
         assert reply.status == 200
-        assert (await p.queued(3))[-1] == call("https://www.youtube.com/watch?v=titan")
-        assert (await p.job())["rows"][2]["status"] == "missing"
+        assert p.queued_ids()[-1] == "titan"
+        job = await p.job()
+        assert job["rows"][2]["status"] == "missing"
+        assert job["downloads"] == {"1": "titan", "2": "id-One", "3": "id-Two"}
 
 
-async def test_one_video_that_cannot_be_queued_does_not_stop_the_rest(youtube):
-    async with page(songs("One", "Two", "Three"), youtube) as p:
+async def test_songs_that_cannot_be_saved_are_not_said_to_be_queued(youtube):
+    async with page(songs("One", "Two"), youtube) as p:
         await p.open(YOUTUBE)
-        p.queue.side_effect = [RuntimeError("boom"), None, None]
-        await p.post("download", {"songs": [
-            {"index": i, "video_id": f"id-{t}"} for i, t in enumerate(["One", "Two", "Three"])
-        ]})
-        assert len(await p.queued(3)) == 3
+        p.queue.side_effect = OSError("No space left on device")
+        reply = await p.post("download", {"songs": [{"index": 0, "video_id": "id-One"}]})
+        assert reply.status == 507 and "couldn't be saved" in reply.json()["error"]
+        assert (await p.job())["downloads"] == {}
 
 
 async def test_spotify_songs_are_searched_and_nothing_is_queued_before_asked(youtube):
@@ -532,7 +535,10 @@ async def test_spotify_songs_are_searched_and_nothing_is_queued_before_asked(you
         assert p.queue.await_count == 0
         reply = await p.post("download", {"songs": [{"index": 0, "video_id": "one"}]})
         assert reply.json() == {"queued": 1}
-        assert await p.queued(1) == [call("https://www.youtube.com/watch?v=one")]
+        [song] = p.queued()
+        # The download checks the video against the song once more.
+        assert song["id"] == "one"
+        assert [(w["title"], w["artists"]) for w in song["wanted"]] == [("One", ["Nobody"])]
 
 
 async def test_a_few_songs_at_a_time_and_a_failure_stops_nothing(youtube):
@@ -588,7 +594,6 @@ async def test_check_again_finds_what_has_reached_the_library(youtube):
     async with page(tracks, youtube) as p:
         before = await p.open(YOUTUBE)
         await p.post("download", {"songs": [{"index": 1, "video_id": "id-One"}]})
-        await p.queued(1)
         assert (await p.post("check-again")).status == 200
         assert [r["status"] for r in (await p.job())["rows"]] == ["matched", "missing", "missing"]
 

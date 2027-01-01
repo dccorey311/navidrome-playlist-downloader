@@ -36,6 +36,7 @@ from feeds import (
     is_channel_extraction, unexpected_ytdl_error,
 )
 from naming import OUTPUT_TEMPLATE, AlreadyDownloaded, NameClaims, SongNamePreProcessor, clip_label
+from navidrome.providers.youtube import is_refusal
 from song_check import AtomicMovePP, HeldBack, SongCheckPP, SongGatePP, SquareCoverPP
 from url_guard import validate_url, install_socket_guard, download_proxies
 import ffmpeg_guard  # noqa: F401 -- importing it puts ffmpeg's connections behind the guard
@@ -207,6 +208,13 @@ _DOWNLOAD_RETRIES = 10
 # cover 4xx, so a wait there would hold every missing fragment for five minutes
 # before yt-dlp skips it.
 _RETRY_SLEEP_MAX_SECONDS = 60
+
+
+# How long the other songs wait for a retry once YouTube has refused one.
+_REFUSED_PAUSE_SECONDS = 600
+_NOT_TRIED_MSG = (
+    "YouTube is refusing downloads right now, so this song wasn't tried. "
+    "Nothing is wrong with it: retry in an hour or so.")
 
 
 def _retry_sleep(n: int) -> float:
@@ -1512,21 +1520,26 @@ class PersistentQueue:
         self.store.save({"items": items})
         return items
 
-    async def put(self, value):
-        key = value.info.url
+    async def put(self, value, *, must_save=True):
+        await self.put_all([value], must_save=must_save)
+
+    async def put_all(self, values, *, must_save=True):
+        """Add downloads with one write: after an error, none of them is in the queue.
+
+        Without *must_save* an error is only logged, and the next write catches up.
+        """
         async with self._lock:
-            old = self.dict.get(key)
-            self.dict[key] = value
+            before = OrderedDict(self.dict)
+            self.dict.update((value.info.url, value) for value in values)
             try:
                 await self._save_dict_async()
             except Exception:
-                if old is None:
-                    del self.dict[key]
-                else:
-                    self.dict[key] = old
-                raise
+                if must_save:
+                    self.dict = before
+                    raise
+                log.exception("Could not save the %s list", self.identifier)
 
-    async def delete(self, key):
+    async def delete(self, key, *, must_save=True):
         async with self._lock:
             if key in self.dict:
                 old = self.dict[key]
@@ -1534,8 +1547,10 @@ class PersistentQueue:
                 try:
                     await self._save_dict_async()
                 except Exception:
-                    self.dict[key] = old
-                    raise
+                    if must_save:
+                        self.dict[key] = old
+                        raise
+                    log.exception("Could not save the %s list", self.identifier)
 
     def empty(self):
         return not bool(self.dict)
@@ -1577,18 +1592,28 @@ class DownloadQueue:
         self._scheduled_probe_failures: dict[str, int] = {}
         self._live_monitor_task: Optional[asyncio.Task] = None
         self._live_monitor_wakeup = asyncio.Event()
+        # Until then (time.monotonic) nothing is downloaded: YouTube has just refused.
+        self._refused_until = 0.0
 
     def cancel_add(self):
         self._add_generation += 1
         log.info('Playlist add operation canceled by user')
 
     async def __import_queue(self):
-        for k, v in self.queue.saved_items():
-            await self.__import_saved(v, True)
+        await self.__import_all(self.queue, True)
 
     async def __import_pending(self):
-        for k, v in self.pending.saved_items():
-            await self.__import_saved(v, False)
+        await self.__import_all(self.pending, False)
+
+    async def __import_all(self, queue, auto_start):
+        saved = queue.saved_items()
+        # All of them before the first write, which replaces the file they are in.
+        # Being stopped halfway through lost the ones that were not added yet.
+        for key, info in saved:
+            queue.dict.setdefault(key, Download.record(info))
+        for key, info in saved:
+            if queue.exists(key):  # else canceled meanwhile
+                await self.__import_saved(info, auto_start)
 
     async def __import_saved(self, info, auto_start):
         # Saved by an earlier version, it can carry any options. Whether it was
@@ -1603,6 +1628,7 @@ class DownloadQueue:
             info.status = 'error'
             info.msg = error['msg']
             await self.done.put(Download.record(info))
+            await (self.queue if auto_start else self.pending).delete(info.url)
             await self.notifier.completed(info)
 
     async def initialize(self):
@@ -1765,6 +1791,10 @@ class DownloadQueue:
             if download.canceled:
                 log.info(f"Download {download.info.title} was canceled, skipping start.")
                 return
+            if time.monotonic() < self._refused_until:
+                download.info.msg = _NOT_TRIED_MSG
+                await self._post_download_cleanup(download)
+                return
             try:
                 await download.start(self.notifier, self._download_executor)
             except Exception as exc:
@@ -1777,6 +1807,9 @@ class DownloadQueue:
                 # If the worker did come up, nothing is reading its status any
                 # more: stop it rather than let it download unseen.
                 download._kill_if_alive()
+            if download.info.status != 'finished' and is_refusal(download.info.msg or ''):
+                # Asking for the other songs as well only makes it last longer.
+                self._refused_until = time.monotonic() + _REFUSED_PAUSE_SECONDS
             await self._post_download_cleanup(download)
 
     async def _post_download_cleanup(self, download):
@@ -1799,11 +1832,14 @@ class DownloadQueue:
                 download.info.size = None
         download.close()
         if self.queue.exists(download.info.url):
-            await self.queue.delete(download.info.url)
+            if not download.canceled:
+                # First, so that being stopped in between can't lose the song. Nor may
+                # a full disk: the song is done, whether that can be written or not.
+                await self.done.put(download, must_save=False)
+            await self.queue.delete(download.info.url, must_save=False)
             if download.canceled:
                 bg_tasks.create_task(self.notifier.canceled(download.info.url), name="notify_canceled")
             else:
-                await self.done.put(download)
                 bg_tasks.create_task(self.notifier.completed(download.info), name="notify_completed")
                 clear_after = self.config.CLEAR_COMPLETED_AFTER
                 if clear_after > 0:
@@ -1879,10 +1915,11 @@ class DownloadQueue:
             dldirectory = base_directory
         return dldirectory, None
 
-    async def __add_download(self, dl, auto_start):
+    def __make_download(self, dl):
+        """A download ready to run, or why there can't be one."""
         dldirectory, error_message = self.__calc_download_path(dl.download_type, dl.folder)
         if error_message is not None:
-            return error_message
+            return None, error_message
         ytdl_options = self._build_ytdl_options()
         playlist_item_limit = getattr(dl, 'playlist_item_limit', 0)
         if playlist_item_limit > 0:
@@ -1892,6 +1929,12 @@ class DownloadQueue:
             dldirectory, self.config.TEMP_DIR, dl.quality, dl.format, ytdl_options, dl,
             allow_private=self.config.ALLOW_PRIVATE_ADDRESSES, state_dir=self.config.STATE_DIR,
             claims_dir=self._claims_dir)
+        return download, None
+
+    async def __add_download(self, dl, auto_start):
+        download, error_message = self.__make_download(dl)
+        if error_message is not None:
+            return error_message
         is_upcoming = (
             getattr(dl, 'live_status', None) == 'is_upcoming'
             or getattr(dl, 'status', None) == 'scheduled'
@@ -2033,7 +2076,42 @@ class DownloadQueue:
         *wanted* is the playlist song it was chosen for: the video must still be that song.
         """
         options = self._fixed_options().clipped(clip_start, clip_end)
+        self._refused_until = 0.0
         return await self.add(url, options.replace(wanted=(wanted,) if wanted else ()))
+
+    async def add_songs(self, songs):
+        """Queue videos that the importer has already looked up.
+
+        With one write and without asking YouTube again: when this returns, a restart
+        can't lose any of them, and when it raises, none was added.
+        """
+        self._refused_until = 0.0
+        downloads = []
+        for song in songs:
+            url, wanted = song['url'], list(song.get('wanted') or ())
+            self._canceled_urls.discard(url)
+            waiting = next((q for q in (self.queue, self.pending) if q.exists(url)), None)
+            if waiting is not None:
+                known = waiting.get(url).info.wanted
+                known.extend(w for w in wanted if w not in known)
+                continue
+            info = DownloadInfo(
+                id=song['id'], title=song['title'], url=url, error=None,
+                entry={'duration': song.get('duration')},
+                **self._fixed_options().replace(wanted=tuple(wanted)).download_info_fields())
+            download, error = self.__make_download(info)
+            if error is not None:
+                raise OSError(error['msg'])
+            info.status = 'queued'
+            downloads.append(download)
+        await self.queue.put_all(downloads)
+        for download in downloads:
+            bg_tasks.create_task(self.__start_download(download), name="start_download")
+            await self.notifier.added(download.info)
+            if self.done.exists(download.info.url):
+                await self.done.delete(download.info.url, must_save=False)
+                await self.notifier.cleared(download.info.url)
+        return {'status': 'ok'}
 
     async def add(self, url, options: DownloadOptions, *, already=None, _add_gen=None, retry_entry=None):
         if already is not None:
@@ -2104,6 +2182,7 @@ class DownloadQueue:
         info = self.done.get(id).info
         if info.status != 'error':
             return {'status': 'error', 'msg': 'Only failed downloads can be retried.'}
+        self._refused_until = 0.0
 
         # The stored options may be from before they were fixed (a video, another
         # format), so only the start and end times carry over.

@@ -22,6 +22,7 @@ import bg_tasks
 import format_catalog
 from ytdl import DownloadQueueNotifier, DownloadQueue, Download
 from feeds import browse_playlist
+from cookie_file import cookie_problem
 from navidrome import server as navidrome_server
 from navidrome.config import get_settings
 from navidrome.security import GATE, MAX_BODY_BYTES, login_guard, session_cookie
@@ -469,7 +470,8 @@ navidrome_settings = get_settings()
 navidrome_importer = navidrome_server.Importer(
     settings=navidrome_settings,
     sessions=SessionStore(navidrome_settings.session_ttl_minutes * 60),
-    queue=lambda url: dqueue.add_music(url),
+    queue=lambda songs: dqueue.add_songs(songs),
+    state_path=os.path.join(config.STATE_DIR, 'imports'),
     cookiefile=lambda: config.YTDL_OPTIONS.get('cookiefile'),
 )
 
@@ -787,6 +789,9 @@ async def upload_cookies(request):
         if size > max_size:
             return web.Response(status=400, text=serializer.encode({'status': 'error', 'msg': 'Cookie file too large (max 1MB)'}))
         content.extend(chunk)
+
+    if problem := cookie_problem(bytes(content)):
+        return web.Response(status=400, text=serializer.encode({'status': 'error', 'msg': problem}))
 
     tmp_cookie_path = f"{COOKIES_PATH}.tmp"
     with open(tmp_cookie_path, 'wb') as f:

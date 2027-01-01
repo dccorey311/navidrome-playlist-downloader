@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from navidrome.imports import ImportStore
 from navidrome.security import ApiError
 from navidrome.sessions import Session
 
@@ -23,7 +24,8 @@ class ImportTurn:
     A running match or search counts as using it.
     """
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, imports: ImportStore, clock: Callable[[], float] = time.monotonic) -> None:
+        self._imports = imports
         self._clock = clock
         self._session: Session | None = None
         self._last_used = 0.0
@@ -32,9 +34,12 @@ class ImportTurn:
         session = self._session
         if session is None:
             return None
+        user = session.creds.username
+        # Nobody may have asked while a long search was running.
+        self._last_used = max(self._last_used, self._imports.last_change(user))
         if session.closed:
             self._session = None
-        elif session.busy:
+        elif self._imports.busy(user):
             self._last_used = self._clock()
         elif self._clock() - self._last_used > IDLE_S:
             self._session = None
@@ -61,8 +66,7 @@ class ImportTurn:
     def finish(self, session: Session) -> None:
         holder = self.holder()
         if holder is not None and _same_person(holder, session):
-            holder.cancel_jobs()
-            session.cancel_jobs()
+            self._imports.cancel(session.creds.username)  # on all of their devices
             self._session = None
 
     def to_public(self, session: Session) -> dict[str, Any]:

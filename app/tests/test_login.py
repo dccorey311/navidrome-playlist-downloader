@@ -214,10 +214,16 @@ async def test_security_headers_on_every_kind_of_reply(visitor):
     assert (await visitor.get("/api/session")).headers["Cache-Control"] == "no-store"
 
 
+COOKIES = (
+    b"# Netscape HTTP Cookie File\n"
+    b"#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t4102444800\tSID\tmade-up\n"
+)
+
+
 async def test_a_cookies_file_of_up_to_a_megabyte_can_be_uploaded(user, monkeypatch):
     try:
         for size, status in ((900_000, 200), (1_000_001, 400)):
-            reply = await user.post("/upload-cookies", data={"cookies": b"#" * size}, headers=user.csrf)
+            reply = await user.post("/upload-cookies", data={"cookies": COOKIES.ljust(size, b"#")}, headers=user.csrf)
             assert reply.status == status, reply.text
         assert os.path.getsize(main.COOKIES_PATH) == 900_000
         # The YouTube playlist reader uses the same file, from the next request on.

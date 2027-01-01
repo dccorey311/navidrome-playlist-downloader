@@ -16,6 +16,7 @@ from aiohttp.typedefs import Handler
 
 from navidrome import api
 from navidrome.config import Settings
+from navidrome.imports import ImportStore
 from navidrome.jobs import ImportRunner, ProviderFactory
 from navidrome.providers.base import Provider
 from navidrome.providers.spotify import SpotifyProvider
@@ -35,6 +36,7 @@ log = logging.getLogger(__name__)
 
 NAVIDROME_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 PURGE_INTERVAL_S = 60
+SAVE_INTERVAL_S = 3
 
 
 @dataclass(slots=True)
@@ -43,10 +45,11 @@ class Importer:
 
     settings: Settings
     sessions: SessionStore
-    queue: api.QueueVideo
+    queue: api.QueueSongs
     # The cookies file YouTube is read with, looked up per request: it can be
     # uploaded or deleted at any time.
     cookiefile: Callable[[], str | None] = lambda: None
+    state_path: str | None = None  # where the imports are kept; None to keep them in memory
     navidrome_transport: httpx.AsyncBaseTransport | None = None
     outbound_transport: httpx.AsyncBaseTransport | None = None
     providers: ProviderFactory | None = None
@@ -61,6 +64,8 @@ class Importer:
             httpx.AsyncClient(timeout=FETCH_TIMEOUT, transport=self.outbound_transport) as out,
         ):
             subsonic = SubsonicClient(settings.navidrome_url, nd, backoff_s=self.subsonic_backoff_s)
+            imports = ImportStore(self.state_path)
+            self.sessions.is_busy = lambda session: imports.busy(session.creds.username)
             app[api.SERVICES] = api.Services(
                 settings=settings,
                 sessions=self.sessions,
@@ -71,7 +76,8 @@ class Importer:
                 ),
                 subsonic=subsonic,
                 queue=self.queue,
-                turn=ImportTurn(),
+                turn=ImportTurn(imports),
+                imports=imports,
                 runner=ImportRunner(
                     subsonic=subsonic,
                     http=out,
@@ -81,14 +87,19 @@ class Importer:
                     extract=self.extract or SignedOutExtractor(self.cookiefile, ytdlp_extract),
                 ),
             )
-            purger = asyncio.create_task(_purge_loop(self.sessions))
+            loops = [
+                asyncio.create_task(_purge_loop(self.sessions)),
+                asyncio.create_task(_save_loop(imports)),
+            ]
             log.info("Using Navidrome at %s", settings.navidrome_url)
             try:
                 yield
             finally:
-                purger.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await purger
+                for loop in loops:
+                    loop.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await loop
+                await _save(imports)
 
     def _ytdlp(self, url: str, extra: dict[str, Any]) -> dict[str, Any]:
         return ytdlp_extract(url, extra, cookiefile=self.cookiefile())
@@ -106,6 +117,19 @@ async def _purge_loop(sessions: SessionStore) -> None:
     while True:
         await asyncio.sleep(PURGE_INTERVAL_S)
         sessions.purge_expired()
+
+
+async def _save(imports: ImportStore) -> None:
+    try:
+        await imports.save()
+    except Exception:
+        log.exception("Could not save the imports")
+
+
+async def _save_loop(imports: ImportStore) -> None:
+    while True:
+        await asyncio.sleep(SAVE_INTERVAL_S)
+        await _save(imports)
 
 
 async def healthz(_request: web.Request) -> web.Response:

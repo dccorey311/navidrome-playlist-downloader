@@ -11,6 +11,7 @@ import pytest
 from aiohttp.test_utils import TestClient
 
 from navidrome.api import SERVICES
+from navidrome.imports import ImportStore
 from navidrome.providers.base import SourcePlaylist, SourceTrack
 from navidrome.security import ApiError
 from navidrome.sessions import SessionStore
@@ -43,8 +44,13 @@ def clock() -> Clock:
 
 
 @pytest.fixture
-def turn(clock: Clock) -> ImportTurn:
-    return ImportTurn(clock)
+def imports() -> ImportStore:
+    return ImportStore()
+
+
+@pytest.fixture
+def turn(imports: ImportStore, clock: Clock) -> ImportTurn:
+    return ImportTurn(imports, clock)
 
 
 @pytest.fixture
@@ -90,10 +96,10 @@ def test_it_ends_after_the_idle_limit(turn, sessions, clock):
     assert turn.to_public(alice) == FREE
 
 
-async def test_running_work_keeps_it(turn, sessions, clock, monkeypatch):
+async def test_running_work_keeps_it(turn, imports, sessions, clock, monkeypatch):
     alice, bob = sessions.create(creds("alice")), sessions.create(creds("bob"))
     turn.take(alice)
-    monkeypatch.setattr(type(alice), "busy", property(lambda s: s is alice))
+    monkeypatch.setattr(imports, "busy", lambda user: user == "alice")
     clock.now += IDLE_S * 5
     assert turn.to_public(bob)["holder"] == "alice"
     monkeypatch.undo()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import re
@@ -11,10 +10,10 @@ from dataclasses import dataclass
 from typing import Annotated, Any
 
 from aiohttp import web
-from bg_tasks import create_task
 from pydantic import BaseModel, Field, StringConstraints
 
 from navidrome.config import Settings
+from navidrome.imports import ImportStore
 from navidrome.jobs import ImportJob, ImportRunner, Job, JobState, SearchJob
 from navidrome.security import (
     SESSION,
@@ -35,6 +34,7 @@ from navidrome.subsonic import (
     make_token,
 )
 from navidrome.turn import ImportTurn
+from navidrome.urls import Source
 from navidrome.video_search import watch_url
 
 log = logging.getLogger(__name__)
@@ -45,11 +45,10 @@ PlaylistName = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
 ]
 SSE_KEEPALIVE_S = 15.0
-# Each takes yt-dlp a look at the video, so no more at once than Import URLs sends.
-QUEUE_CONCURRENCY = 4
 
-# Puts a video in the download queue, as the Download tab does.
-QueueVideo = Callable[[str], Awaitable[object]]
+# Puts videos in the download queue: each has url, id, title, duration and the "wanted" songs.
+# When it returns, all of them are saved. When it raises, none is.
+QueueSongs = Callable[[list[dict[str, Any]]], Awaitable[object]]
 
 
 @dataclass(slots=True)
@@ -59,8 +58,9 @@ class Services:
     limiter: LoginRateLimiter
     subsonic: SubsonicClient
     runner: ImportRunner
-    queue: QueueVideo
+    queue: QueueSongs
     turn: ImportTurn
+    imports: ImportStore
 
 
 SERVICES = web.AppKey("services", Services)
@@ -144,7 +144,10 @@ async def login(request: web.Request) -> web.Response:
 
 
 async def logout(request: web.Request) -> web.Response:
-    request.app[SERVICES].sessions.destroy(request[SESSION].id)
+    svc, session = request.app[SERVICES], request[SESSION]
+    svc.sessions.destroy(session.id)
+    if not svc.sessions.of(session.creds.username):
+        svc.imports.cancel(session.creds.username)
     response = web.json_response({"ok": True})
     delete_session_cookie(request, response)
     return response
@@ -187,8 +190,9 @@ class CreateBody(BaseModel):
 
 
 def _job(request: web.Request) -> ImportJob:
-    """The import named in the path, among the session's own."""
-    job = request[SESSION].jobs.get(_path_id(request, "job_id"))
+    """The import named in the path, among the user's own."""
+    username = request[SESSION].creds.username
+    job = request.app[SERVICES].imports.get(username, _path_id(request, "job_id"))
     if job is None:
         raise ApiError(404, "That import is no longer available. Start it again.")
     request.app[SERVICES].turn.touch(request[SESSION])
@@ -213,9 +217,17 @@ async def start_import(request: web.Request) -> web.Response:
     svc, session = request.app[SERVICES], request[SESSION]
     body = await _body(request, ImportBody)
     svc.turn.take(session)
+    username = session.creds.username
+    svc.imports.cancel(username)  # a search that was left running, maybe on another device
     job = svc.runner.start(body.url, session.creds)
-    session.add_job(job)
+    svc.imports.add(username, job)
     return web.json_response(job.progress())
+
+
+async def current_import(request: web.Request) -> web.Response:
+    """What the user was working on, for a page that was closed or a login that ended."""
+    job = request.app[SERVICES].imports.latest(request[SESSION].creds.username)
+    return web.json_response({"id": job.id if job else None})
 
 
 async def get_import(request: web.Request) -> web.Response:
@@ -316,7 +328,8 @@ async def start_search(request: web.Request) -> web.Response:
     """Look songs of a Spotify playlist up on YouTube. Downloads nothing."""
     job = _finished_job(request)
     body = await _body(request, SearchBody)
-    if job.search and not job.search.finished:
+    mine = request.app[SERVICES].imports.of(request[SESSION].creds.username)
+    if any(other.search and not other.search.finished for other in mine):
         raise ApiError(409, "A search is already running.")
     if max(body.rows) >= len(job.rows):
         raise ApiError(400, "Some of these songs aren't part of this import.")
@@ -351,25 +364,42 @@ async def download_songs(request: web.Request) -> web.Response:
     body = await _body(request, DownloadBody)
     if any(song.video_id not in job.video_ids(song.index) for song in body.songs):
         raise ApiError(400, "Some of these videos aren't part of this import.")
-    # Not made to wait for: a long playlist takes minutes. A video that can't be
-    # queued is listed under Completed as failed.
-    urls = list(dict.fromkeys(watch_url(song.video_id) for song in body.songs))
-    create_task(_queue_all(request.app[SERVICES].queue, urls), name="queue-import")
-    log.info("Queuing %d songs of an import", len(urls))
-    return web.json_response({"queued": len(urls)})
+    videos: dict[str, dict[str, Any]] = {}
+    for song in body.songs:
+        source = job.rows[song.index].source
+        video = videos.setdefault(
+            song.video_id,
+            {
+                "url": watch_url(song.video_id),
+                "id": song.video_id,
+                "title": " - ".join([*source.artists[:1], source.title]),
+                "duration": source.duration_ms and source.duration_ms / 1000,
+                "wanted": [],
+            },
+        )
+        # What a YouTube playlist has itself can't be another song than that.
+        if job.source != Source.YOUTUBE or song.video_id != source.source_id:
+            video["wanted"].append(job.wanted(song.index, song.video_id))
+    svc = request.app[SERVICES]
+    try:
+        await svc.queue(list(videos.values()))
+    except OSError as exc:
+        log.exception("Could not save the songs of an import")
+        raise ApiError(
+            507, "The songs couldn't be saved, maybe because the disk is full. None was queued."
+        ) from exc
+    job.downloads |= {song.index: song.video_id for song in body.songs}
+    job.touch()
+    await _save_imports(svc)
+    log.info("Queued %d songs of an import", len(videos))
+    return web.json_response({"queued": len(videos)})
 
 
-async def _queue_all(queue: QueueVideo, urls: list[str]) -> None:
-    semaphore = asyncio.Semaphore(QUEUE_CONCURRENCY)
-
-    async def one(url: str) -> None:
-        async with semaphore:
-            try:
-                await queue(url)
-            except Exception:
-                log.exception("Could not queue %s", url)
-
-    await asyncio.gather(*(one(url) for url in urls))
+async def _save_imports(svc: Services) -> None:
+    try:
+        await svc.imports.save()
+    except OSError:
+        log.exception("Could not save the imports")  # tried again in a moment
 
 
 async def _find_newest_by_name(svc: Services, creds: Credentials, name: str) -> str:
@@ -526,6 +556,7 @@ def add_routes(app: web.Application, prefix: str) -> None:
     post(prefix + "/importer", keep_turn)
     app.router.add_delete(prefix + "/importer", finish_turn)
     post(prefix + "/import", start_import)
+    get(prefix + "/import", current_import)
     get(prefix + "/import/{job_id}", get_import)
     get(prefix + "/import/{job_id}/events", import_events)
     post(prefix + "/import/{job_id}/create", create_from_import)
