@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from navidrome.urls import (
+    find_playlist_link,
     MAX_REDIRECTS,
     PlaylistRef,
     Source,
@@ -143,3 +144,50 @@ async def test_response_size_is_capped() -> None:
             await fetch_limited(
                 http, "https://open.spotify.com/x", frozenset({"open.spotify.com"}), max_bytes=1024
             )
+
+
+OTHER_ID = "0" * 22
+LINK = f"https://open.spotify.com/playlist/{SP_ID}?si=abc"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        LINK,
+        f"  {LINK}\n",
+        f"Listen to my mix on Spotify! {LINK}.",
+        f"(see {LINK})",
+        f"<{LINK}>",
+        f"open.spotify.com/playlist/{SP_ID}",
+        f"spotify:playlist:{SP_ID}",
+        f"spotify:user:somebody:playlist:{SP_ID}",
+        f"https://open.spotify.com/intl-pt-BR/playlist/{SP_ID}",
+        f"{LINK} {LINK}xyz",  # the same playlist, shared twice
+        f"{LINK} and my profile https://open.spotify.com/user/somebody",
+    ],
+)
+def test_finds_the_link_in_what_was_pasted(text: str) -> None:
+    link = find_playlist_link(text)
+    assert parse_playlist_url(link) == PlaylistRef(Source.SPOTIFY, SP_ID)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"{LINK} https://open.spotify.com/playlist/{OTHER_ID}",
+        f"{LINK}https://open.spotify.com/playlist/{OTHER_ID}?si=1",
+        f"{LINK}\nhttps://www.youtube.com/playlist?list=PLxyz",
+        "https://spotify.link/abc https://spotify.link/abd",
+    ],
+)
+def test_two_playlists_at_once_are_refused(text: str) -> None:
+    with pytest.raises(UrlError, match="2 playlist links"):
+        find_playlist_link(text)
+
+
+def test_what_is_no_playlist_link_is_still_refused() -> None:
+    for text in ("", "hello there", "https://open.spotify.com/track/" + SP_ID,
+                 "https://notyoutube.com/playlist?list=PLxyz", "javascript:alert(1)",
+                 "https://open.spotify.com.evil.com/playlist/" + SP_ID):
+        with pytest.raises(UrlError):
+            parse_playlist_url(find_playlist_link(text))

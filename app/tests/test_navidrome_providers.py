@@ -11,7 +11,7 @@ import yt_dlp
 from aiohttp import web
 
 from navidrome import api, server
-from navidrome.providers.base import ProviderError
+from navidrome.providers.base import ProviderError, SourcePlaylist
 from navidrome.providers.spotify import SpotifyProvider
 from navidrome.providers.spotify_parse import parse_embed_page, parse_song_count
 from navidrome.providers.youtube import (
@@ -64,15 +64,115 @@ def sp_track(title: str, artists: str, ms: int = 200_000, tid: str = "abc") -> d
 
 
 def test_parse_embed_page() -> None:
-    playlist = parse_embed_page(
-        embed_page([sp_track("Stop The Wedding!", "Ashe"), sp_track("Duet", "A, B\u00a0C")])
+    # Spotify writes a no-break space after the comma between two artists, and only there.
+    playlist, listed = parse_embed_page(
+        embed_page([sp_track("Stop The Wedding!", "Ashe"), sp_track("Duet", "A,\u00a0B\u00a0C")])
     )
+    assert listed == 2 and playlist.warnings == []
     assert playlist.name == "Today’s Top Hits"
     assert playlist.tracks[0].title == "Stop The Wedding!"
     assert playlist.tracks[0].artists == ["Ashe"]
     assert playlist.tracks[0].duration_ms == 200_000
     assert playlist.tracks[0].source_id == "abc"
     assert playlist.tracks[1].artists == ["A", "B C"]
+
+
+def test_an_artist_with_a_comma_stays_one_artist() -> None:
+    entries = [
+        sp_track("See You Again", "Tyler, The Creator,\u00a0Kali Uchis"),
+        sp_track("September", "Earth, Wind & Fire"),
+    ]
+    playlist, _ = parse_embed_page(embed_page(entries))
+    assert [t.artists for t in playlist.tracks] == [
+        ["Tyler, The Creator", "Kali Uchis"],
+        ["Earth, Wind & Fire"],
+    ]
+
+
+def test_the_explicit_mark_is_read() -> None:
+    entries = [{**sp_track("S", "A"), **more} for more in (
+        {"isExplicit": True}, {"isExplicit": False}, {}, {"isExplicit": "yes"}
+    )]
+    playlist, _ = parse_embed_page(embed_page(entries))
+    assert [t.explicit for t in playlist.tracks] == [True, False, None, None]
+
+
+EPISODE = {**sp_track("Talk", "Show"), "uri": "spotify:episode:x", "entityType": "episode"}
+COUNT = '<meta name="music:song_count" content="{}"/>'
+
+
+async def spotify(
+    entries: list[dict[str, Any]], *counts: httpx.Response | Exception
+) -> tuple[SourcePlaylist, int]:
+    """The playlist as read, and how often its length was asked for."""
+    left = list(counts)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/embed/"):
+            return httpx.Response(200, text=embed_page(entries))
+        answer = left.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        playlist = await SpotifyProvider(http).fetch(PlaylistRef(Source.SPOTIFY, SP_ID), 500)
+    return playlist, len(counts) - len(left)
+
+
+def count(number: int) -> httpx.Response:
+    return httpx.Response(200, text=COUNT.format(number))
+
+
+@pytest.fixture(autouse=True)
+def no_waiting(monkeypatch) -> None:
+    monkeypatch.setattr("navidrome.providers.spotify.RETRY_S", 0)
+
+
+@pytest.mark.anyio
+async def test_what_is_left_out_of_a_spotify_playlist_is_said() -> None:
+    songs = [sp_track(f"Song {i}", "Artist", tid=str(i)) for i in range(100)]
+    oops = httpx.ReadTimeout("slow")
+    for entries, answers, asked, kept, said in (
+        (songs[:5], [count(5)], 1, 5, []),
+        (songs[:5], [count(8)], 1, 5, ["lists 5 of 8 songs"]),
+        (songs[:5], [oops, count(8)], 2, 5, ["lists 5 of 8 songs"]),
+        (songs[:5], [httpx.Response(200, text="<html>"), oops], 2, 5, ["didn't say how long"]),
+        (songs[:5], [httpx.Response(429), count(5)], 1, 5, ["didn't say how long"]),
+        (songs, [count(100)], 1, 100, []),
+        (songs, [count(240)], 1, 100, ["first 100 of 240 songs", ]),
+        (songs, [oops, oops], 2, 100, ["may be longer"]),
+        ([*songs[:5], EPISODE], [count(6)], 1, 5, ["1 podcast episode was left out"]),
+        ([*songs[:5], EPISODE, EPISODE, {"entityType": "track"}, None], [count(9)], 1, 5,
+         ["2 podcast episodes were left out", "2 entries couldn't be read"]),
+        # 100 entries are shown, whatever they are.
+        ([*songs[:97], *[EPISODE] * 3], [oops, oops], 2, 97, ["3 podcast", "may be longer"]),
+    ):
+        playlist, was_asked = await spotify(entries, *answers)
+        assert (len(playlist.tracks), was_asked) == (kept, asked)
+        assert len(playlist.warnings) == len(said), playlist.warnings
+        for warning, part in zip(playlist.warnings, said, strict=True):
+            assert part in warning
+
+
+@pytest.mark.anyio
+async def test_a_playlist_without_songs_says_why() -> None:
+    for entries, total, said in (
+        ([EPISODE] * 3, 3, "There are no songs in it. 3 podcast episodes"),
+        ([], 25, "Local files can't be read"),
+        ([], 0, "empty or isn't readable"),
+    ):
+        with pytest.raises(ProviderError, match=said):
+            await spotify(entries, count(total))
+
+
+@pytest.mark.anyio
+async def test_spotify_being_down_is_not_blamed_on_the_link() -> None:
+    for status, said in ((503, "has a problem"), (429, "refusing requests"), (403, "HTTP 403")):
+        transport = httpx.MockTransport(lambda _r, s=status: httpx.Response(s))
+        async with httpx.AsyncClient(transport=transport) as http:
+            with pytest.raises(ProviderError, match=said):
+                await SpotifyProvider(http).fetch(PlaylistRef(Source.SPOTIFY, SP_ID), 500)
 
 
 def test_parse_embed_not_found_page() -> None:
@@ -91,22 +191,8 @@ def test_parse_embed_layout_changed() -> None:
 
 def test_parse_song_count() -> None:
     assert parse_song_count('<meta name="music:song_count" content="250"/>') == 250
+    assert parse_song_count('<meta content="25" property="x" name="music:song_count">') == 25
     assert parse_song_count("<meta>") is None
-
-
-@pytest.mark.anyio
-async def test_spotify_provider_warns_when_truncated() -> None:
-    tracks = [sp_track(f"Song {i}", "Artist", tid=str(i)) for i in range(100)]
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.startswith("/embed/"):
-            return httpx.Response(200, text=embed_page(tracks))
-        return httpx.Response(200, text='<meta name="music:song_count" content="240"/>')
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        playlist = await SpotifyProvider(http).fetch(PlaylistRef(Source.SPOTIFY, SP_ID), 500)
-    assert len(playlist.tracks) == 100
-    assert playlist.warnings == ["Spotify only exposed 100 of 240 tracks."]
 
 
 @pytest.mark.anyio

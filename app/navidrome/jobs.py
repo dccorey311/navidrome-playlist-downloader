@@ -11,7 +11,7 @@ import logging
 import secrets
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 
@@ -31,6 +31,7 @@ from navidrome.urls import (
     PlaylistRef,
     Source,
     UrlError,
+    find_playlist_link,
     is_short_spotify,
     parse_playlist_url,
     resolve_spotify_short_link,
@@ -232,12 +233,19 @@ class ImportRunner:
         job.task = asyncio.create_task(self._check_again(job, creds))
 
     def search_videos(self, job: ImportJob, indexes: list[int]) -> SearchJob:
-        rows = [job.rows[i] for i in indexes]
-        job.search = SearchJob(total=len(rows))
-        job.search.task = asyncio.create_task(self._search_videos(job, job.search, rows))
+        # A song that is in the playlist twice is searched once.
+        same: dict[str, list[Row]] = {}
+        for row in (job.rows[i] for i in indexes):
+            own = row.source.source_id if job.source == Source.YOUTUBE else None
+            same.setdefault(repr(replace(row.source, source_id=own)), []).append(row)
+        job.search = SearchJob(total=len(indexes))
+        job.search.task = asyncio.create_task(
+            self._search_videos(job, job.search, list(same.values()))
+        )
         return job.search
 
     async def resolve(self, url: str) -> PlaylistRef:
+        url = find_playlist_link(url)
         if is_short_spotify(url):
             return await resolve_spotify_short_link(self.http, url)
         return parse_playlist_url(url)
@@ -283,8 +291,11 @@ class ImportRunner:
         finally:
             job.touch()
 
-    async def _search_videos(self, job: ImportJob, search: SearchJob, rows: list[Row]) -> None:
-        async def one(row: Row) -> None:
+    async def _search_videos(
+        self, job: ImportJob, search: SearchJob, songs: list[list[Row]]
+    ) -> None:
+        async def one(rows: list[Row]) -> None:
+            row = rows[0]
             async with self._searching:
                 if search.error:
                     return  # not searched: no result, so the page offers it again
@@ -299,12 +310,12 @@ class ImportRunner:
                 except Exception:
                     log.exception("Could not search for song %d", row.index)
                     match = VideoMatch(MatchStatus.UNCHECKED, (), UNREAD)
-            job.videos[row.index] = match
-            search.done += 1
+            job.videos |= {row.index: match for row in rows}
+            search.done += len(rows)
             search.touch()
 
         try:
-            await asyncio.gather(*(one(row) for row in rows))
+            await asyncio.gather(*(one(rows) for rows in songs))
             if search.error:
                 log.warning("Stopped a search after %d of %d songs", search.done, search.total)
         finally:

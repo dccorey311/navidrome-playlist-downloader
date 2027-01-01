@@ -287,3 +287,13 @@ async def test_a_video_with_a_problem_cannot_be_downloaded(youtube):
         assert result["choices"][0]["problem"]
         reply = await p.post("download", {"songs": [{"index": 0, "video_id": "noalbum"}]})
         assert reply.status == 400
+
+
+async def test_a_song_that_is_in_the_playlist_twice_is_searched_once(youtube):
+    async with page(songs("Song0", "Song1", "Song0"), youtube) as p:
+        await p.open(f"My mix: {SPOTIFY}!")
+        await p.post("search", {"rows": [0, 1, 2]})
+        found = await p.search()
+    assert found["done"] == found["total"] == 3
+    assert {r["index"]: r["choices"][0]["id"] for r in found["results"]} == {0: "v0", 1: "v1", 2: "v0"}
+    assert len(youtube.calls) == 4

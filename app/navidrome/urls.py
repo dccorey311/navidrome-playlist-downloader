@@ -26,7 +26,14 @@ YOUTUBE_HOSTS = frozenset({"music.youtube.com", "www.youtube.com", "youtube.com"
 ALLOWED_INPUT_HOSTS = SPOTIFY_HOSTS | SPOTIFY_SHORT_HOSTS | YOUTUBE_HOSTS
 
 _SPOTIFY_ID = re.compile(r"^[A-Za-z0-9]{22}$")
-_SPOTIFY_PATH = re.compile(r"^/(?:intl-[a-z-]+/)?(?:user/[^/]+/)?(?:embed/)?playlist/([^/]+)/?$")
+_SPOTIFY_PATH = re.compile(r"^/(?:intl-[A-Za-z-]+/)?(?:user/[^/]+/)?(?:embed/)?playlist/([^/]+)/?$")
+# A link in a shared text. Two that were pasted without a space between them are two links.
+_LINK = re.compile(
+    r"(?:https?://|(?<![\w.@/-])(?:open\.spotify\.com|spotify\.link|(?:www\.|music\.)?youtube\.com"
+    r"|youtu\.be)/)(?:(?!https?://)[^\s<>\"])+",
+    re.IGNORECASE,
+)
+_SPOTIFY_URI = re.compile(r"\bspotify:(?:user:[^:\s]+:)?playlist:([A-Za-z0-9]{22})\b")
 _YT_LIST_ID = re.compile(r"^[A-Za-z0-9_-]{2,64}$")
 _SPOTIFY_URL_IN_BODY = re.compile(
     r"https://open\.spotify\.com/[A-Za-z0-9_/\-]*playlist/[A-Za-z0-9]{22}"
@@ -102,6 +109,25 @@ def parse_playlist_url(url: str) -> PlaylistRef:
     if not _YT_LIST_ID.match(list_id):
         raise UrlError("That YouTube playlist ID doesn't look valid.")
     return PlaylistRef(Source.YOUTUBE, list_id)
+
+
+def find_playlist_link(text: str) -> str:
+    """The one playlist link in a pasted text, which may be a whole shared message."""
+    text = _SPOTIFY_URI.sub(r" https://open.spotify.com/playlist/\1 ", text)
+    links = [link.rstrip(".,;:!?'\u2019\u201d)]}*") for link in _LINK.findall(text)]
+    if not links:
+        return text
+    playlists: dict[object, str] = {}
+    for link in links:
+        try:
+            playlists.setdefault(link if is_short_spotify(link) else parse_playlist_url(link), link)
+        except UrlError:
+            continue
+    if len(playlists) > 1:
+        raise UrlError(
+            f"There are {len(playlists)} playlist links in there. Please import one at a time."
+        )
+    return next(iter(playlists.values()), links[0])
 
 
 async def fetch_limited(
