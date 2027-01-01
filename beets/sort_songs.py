@@ -270,9 +270,12 @@ class Sorter:
         self.log(f"Held back {path.name}: {reason}")
 
     def _twin(self, path, songs):
-        """The song in the library that this one would double."""
+        """The song in the library that this one would double.
+
+        Takes songs that beets had to forget out of *songs*: the next one can get their number.
+        """
         title, artist, album, _ = identity(path)
-        for number, (known, *names) in songs.items():
+        for number, (known, *names) in list(songs.items()):
             if song_key(*names[:2]) != song_key(title, artist):
                 continue
             if other_recordings(names[2]) != other_recordings(album):
@@ -283,6 +286,7 @@ class Sorter:
             if any(other.exists() for other, *_ in songs.values()):
                 self.log(f"{known} is gone, so beets forgets it")
                 self.forget(number)
+                del songs[number]
         return None
 
     def sort(self, path):

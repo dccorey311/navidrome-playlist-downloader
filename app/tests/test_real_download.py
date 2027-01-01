@@ -240,8 +240,8 @@ async def test_playlists_and_channels_make_no_subfolder(cfg, site, feed):
 async def test_a_killed_download_process_is_replaced(cfg, site, tmp_path):
     choose, killed = NameClaims.choose, tmp_path / "killed"
 
-    def killed_once(self, *args):
-        name = choose(self, *args)
+    def killed_once(self, *args, **kwargs):
+        name = choose(self, *args, **kwargs)
         if not killed.exists():
             killed.touch()
             os.kill(os.getpid(), signal.SIGKILL)
@@ -263,7 +263,9 @@ async def test_a_video_that_is_not_the_wanted_song_is_held_back(cfg, site):
     wanted = {"title": "Get Lucky", "artists": ["Daft Punk"], "duration_ms": SECONDS * 1000}
     info, = await download(cfg, site, "aaaaaaaaaaa", fails=True, wanted=wanted)
     assert "another song or version" in info.msg and songs(cfg) == []
-    await download(cfg, site, "ccccccccccc", wanted=wanted)
+    # The list still has the failed one.
+    infos = await download(cfg, site, "ccccccccccc", fails=True, wanted=wanted)
+    assert [(i.id, i.status) for i in infos] == [("aaaaaaaaaaa", "error"), ("ccccccccccc", "finished")]
     assert songs(cfg) == ["Daft Punk - Get Lucky.mp3"]
 
 
@@ -271,6 +273,6 @@ async def test_a_damaged_earlier_download_is_replaced(cfg, site):
     await download(cfg, site, "aaaaaaaaaaa")
     path = os.path.join(cfg.DOWNLOAD_DIR, "Daft Punk - One More Time.mp3")
     size = os.path.getsize(path)
-    os.truncate(path, size - 20_000)
+    os.truncate(path, size - 30_000)  # more than the two seconds that may be missing
     await download(cfg, site, "aaaaaaaaaaa")
     assert songs(cfg) == ["Daft Punk - One More Time.mp3"] and os.path.getsize(path) == size

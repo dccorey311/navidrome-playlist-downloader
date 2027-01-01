@@ -156,6 +156,18 @@ def test_a_song_whose_file_was_deleted_can_come_back(server):
     assert ONE in server.songs() and server.listed() == server.songs()
 
 
+def test_the_newest_song_can_come_back_too(server):
+    """beets gives the next song the number of the newest one, once that is forgotten."""
+    for name, title in (("b.mp3", "Other"), ("a.mp3", "Song")):
+        server.put(name, title=title)
+        server.run()
+    (server.library / ONE).unlink()
+    server.put()
+    assert server.run() is True
+    assert ONE in server.songs() and server.listed() == server.songs()
+    assert server.left() == [] and server.held() == {}
+
+
 def test_an_absent_library_disk_makes_beets_forget_nothing(server):
     server.put()
     server.run()
