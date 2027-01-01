@@ -23,6 +23,7 @@ from typing import Any, Optional
 
 import yt_dlp.networking.impersonate
 from yt_dlp.postprocessor.common import PostProcessor
+from yt_dlp.postprocessor.movefilesafterdownload import MoveFilesAfterDownloadPP
 import bg_tasks
 from dl_formats import get_format, get_opts
 from download_options import DownloadOptions
@@ -35,6 +36,7 @@ from feeds import (
     is_channel_extraction, unexpected_ytdl_error,
 )
 from naming import OUTPUT_TEMPLATE, AlreadyDownloaded, NameClaims, SongNamePreProcessor, clip_label
+from song_check import AtomicMovePP, HeldBack, SongCheckPP, SongGatePP, SquareCoverPP
 from url_guard import validate_url, install_socket_guard, download_proxies
 import ffmpeg_guard  # noqa: F401 -- importing it puts ffmpeg's connections behind the guard
 from urllib.parse import urlsplit
@@ -410,6 +412,11 @@ class _ConfinedYoutubeDL(yt_dlp.YoutubeDL):
         self._reused_file = filename if in_place and not info.get('__real_download') else None
         return super().post_process(filename, info, files_to_move)
 
+    def run_pp(self, pp, infodict):
+        if type(pp) is MoveFilesAfterDownloadPP:
+            pp = AtomicMovePP(self, pp._downloaded)
+        return super().run_pp(pp, infodict)
+
     def _delete_downloaded_files(self, *files_to_delete, **kwargs):
         super()._delete_downloaded_files(
             *(f for f in files_to_delete if f != self._reused_file), **kwargs)
@@ -552,6 +559,7 @@ _DOWNLOAD_INFO_DEFAULTS: dict[str, Any] = {
     "subtitle_language": "en",
     "subtitle_mode": "prefer_manual",
     "ytdl_options_overrides": {},
+    "wanted": [],
     "entry": None,
     "subtitle_files": [],
     "chapter_files": [],
@@ -627,6 +635,7 @@ class DownloadInfo:
         sponsorblock=False,
         audio_tags='with_cover',
         video_password=None,
+        wanted=(),
     ):
         self.id = id if len(custom_name_prefix) == 0 else _join_prefix(custom_name_prefix, id)
         self.title = title if len(custom_name_prefix) == 0 else _join_prefix(custom_name_prefix, title)
@@ -655,6 +664,7 @@ class DownloadInfo:
         self.sponsorblock = sponsorblock
         self.audio_tags = audio_tags
         self.video_password = video_password
+        self.wanted = list(wanted)
         self.chapter_template = chapter_template
         self.subtitle_language = subtitle_language
         self.subtitle_mode = subtitle_mode
@@ -690,7 +700,7 @@ class DownloadInfo:
     # internally to derive the primary caption ``filename``, and
     # ``video_password`` is a secret supplied by the user that must never
     # reach browser clients (Socket.IO broadcasts, /history, etc.).
-    _PUBLIC_EXCLUDED_FIELDS = ("entry", "subtitle_files", "video_password")
+    _PUBLIC_EXCLUDED_FIELDS = ("entry", "subtitle_files", "video_password", "wanted")
 
     def to_public_dict(self) -> dict:
         """Return the client-facing view, omitting server-only/bulky fields."""
@@ -779,6 +789,7 @@ _PERSISTED_DOWNLOAD_FIELDS = (
     "live_release_timestamp",
     "status",
     "timestamp",
+    "wanted",
     "error",
     "msg",
     "filename",
@@ -1020,12 +1031,18 @@ class Download:
                 ),
                 when='pre_process',
             )
-            # Last of the three: it picks the file name, and the two above look
+            check = SongCheckPP(ydl, clip=(self.info.clip_start, self.info.clip_end))
+            ydl.add_post_processor(SongGatePP(ydl, wanted=self.info.wanted), when='pre_process')
+            # After the pictures were made JPEG, and after all else was written.
+            ydl.add_post_processor(SquareCoverPP(ydl), when='before_dl')
+            ydl.add_post_processor(check, when='post_process')
+            # Last of these: it picks the file name, and the ones above look
             # at which fields the site itself supplied.
             ydl.add_post_processor(
                 SongNamePreProcessor(
                     ydl, directory=self.download_dir, claims=self.claims,
-                    clip=clip_label(self.info.clip_start, self.info.clip_end)),
+                    clip=clip_label(self.info.clip_start, self.info.clip_end),
+                    problem=check.problem),
                 when='pre_process',
             )
         return ydl
@@ -1104,6 +1121,10 @@ class Download:
                 # called is fixed, whatever YTDL_OPTIONS says.
                 'paths': {'home': self.download_dir, 'temp': self._working_dir()},
                 'outtmpl': {'default': OUTPUT_TEMPLATE},
+                # A missing piece fails the download instead of leaving a hole.
+                'skip_unavailable_fragments': False,
+                # Without it a part of a song starts up to ten seconds early.
+                'force_keyframes_at_cuts': True,
             }
             # Set after the ytdl_opts merge: the status reporting and failure
             # messages depend on these, so user options must not replace them.
@@ -1125,6 +1146,9 @@ class Download:
         except AlreadyDownloaded as exc:
             log.info(f"{self.info.title} is already in the download folder: {exc.path}")
             self.status_queue.put({'status': 'finished', 'filename': exc.path})
+        except HeldBack as exc:
+            log.warning(f"{exc} ({self.info.title})")
+            self.status_queue.put({'status': 'error', 'msg': str(exc)})
         except yt_dlp.utils.YoutubeDLError as exc:
             log.error(f"Download error for {self.info.title}: {str(exc)}")
             self.status_queue.put({'status': 'error', 'msg': ytdl_logger.failure_message(str(exc))})
@@ -1808,7 +1832,8 @@ class DownloadQueue:
     def _fixed_options_of(self, info) -> DownloadOptions:
         """The fixed settings for a stored download, which only keeps its start and end times."""
         start, end = _media_duration(info.clip_start), _media_duration(info.clip_end)
-        return self._fixed_options().clipped(start, end)
+        wanted = tuple(w for w in getattr(info, 'wanted', None) or () if isinstance(w, dict))
+        return self._fixed_options().clipped(start, end).replace(wanted=wanted)
 
     def __extract_info(self, url, logger=None):
         debug_logging = logging.getLogger().isEnabledFor(logging.DEBUG)
@@ -1957,6 +1982,10 @@ class DownloadQueue:
                 # clobbering an existing pending entry's options with a
                 # fresh DownloadInfo built from possibly-different args.
                 title = entry.get('title') or key
+                waiting = self.queue if self.queue.exists(key) else self.pending
+                known = waiting.get(key).info.wanted
+                # Two songs of a playlist can lead to one video.
+                known.extend(w for w in options.wanted if w not in known)
                 return {'status': 'ok', 'msg': f'Already in queue: {title}'}
             duration = _media_duration(entry.get('duration'))
             if duration and options.clip_start is not None and options.clip_start >= duration:
@@ -1998,9 +2027,13 @@ class DownloadQueue:
         await self.done.put(download)
         await self.notifier.completed(info)
 
-    async def add_music(self, url, clip_start=None, clip_end=None):
-        """Queue *url* with the fixed settings: what every route that adds songs calls."""
-        return await self.add(url, self._fixed_options().clipped(clip_start, clip_end))
+    async def add_music(self, url, clip_start=None, clip_end=None, wanted=None):
+        """Queue *url* with the fixed settings: what every route that adds songs calls.
+
+        *wanted* is the playlist song it was chosen for: the video must still be that song.
+        """
+        options = self._fixed_options().clipped(clip_start, clip_end)
+        return await self.add(url, options.replace(wanted=(wanted,) if wanted else ()))
 
     async def add(self, url, options: DownloadOptions, *, already=None, _add_gen=None, retry_entry=None):
         if already is not None:

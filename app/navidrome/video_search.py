@@ -90,6 +90,7 @@ _REASONS = {
     Why.CLEAN: "YouTube only has a clean version of this song.",
 }
 NO_ALBUM = "It has no album, so it would show up as [Unknown Album] and without a proper cover."
+NO_COVER = "It only has a widescreen picture, which is no proper cover."
 MAYBE_CLEAN = "YouTube doesn't say whether this is the explicit or the clean version."
 UNSURE = "The name, artist or length isn't quite the same, so this needs a look."
 UNREAD = "YouTube couldn't be read, so nobody knows whether it has this song. Search again."
@@ -155,7 +156,7 @@ class _Upload:
     uploader: Uploader
     recording: bool  # the very recording, from the artist
     doubt: str
-    released: bool  # the track of an album or single, not a video of the song
+    problem: str  # why it can't be downloaded: no album, or no cover
     lyrics: bool  # somebody else's lyric video
     order: tuple[Any, ...]  # best first
 
@@ -176,10 +177,23 @@ def _as_song(entry: dict[str, Any], track: SourceTrack) -> Song | None:
     )
 
 
+def is_delivered(entry: dict[str, Any]) -> bool:
+    """A label's own track, whose picture is its cover on a wide background."""
+    return str(entry.get("description") or "").startswith("Provided to YouTube by")
+
+
+def _has_cover(entry: dict[str, Any]) -> bool:
+    sizes = [
+        (thumb.get("width"), thumb.get("height"))
+        for thumb in entry.get("thumbnails") or []
+        if isinstance(thumb, dict) and thumb.get("width")
+    ]
+    return is_delivered(entry) or not sizes or any(width == height for width, height in sizes)
+
+
 def _uploader(track: SourceTrack, entry: dict[str, Any], artist: float) -> Uploader:
     channel = str(entry.get("channel") or entry.get("uploader") or "")
-    delivered = str(entry.get("description") or "").startswith("Provided to YouTube by")
-    if delivered and artist >= MIN_ARTIST:
+    if is_delivered(entry) and artist >= MIN_ARTIST:
         return Uploader.ARTIST
     name = clean_channel_name(channel)
     owner = Song(id="", title="", artist=name, artists=(), album="", duration_s=None)
@@ -318,9 +332,10 @@ def _judge(
         and score >= threshold
     )
     released = bool(album)
+    problem = NO_ALBUM if not released else "" if _has_cover(entry) else NO_COVER
     doubt = ""
-    if not released:
-        doubt = NO_ALBUM
+    if problem:
+        doubt = problem
     elif not recording:
         doubt = UNSURE
     elif must_be_explicit and entry.get("explicit") is not True:
@@ -330,7 +345,7 @@ def _judge(
     order = (
         bool(doubt),
         not recording,
-        not released,
+        bool(problem),
         -uploader,
         lyrics,
         not exact,
@@ -340,7 +355,7 @@ def _judge(
         -(length or 0),
     )
     found = ScoredCandidate(song, score)
-    return _Upload(entry, found, uploader, recording, doubt, released, lyrics, order)
+    return _Upload(entry, found, uploader, recording, doubt, problem, lyrics, order)
 
 
 def _has_explicit_twin(track: SourceTrack, entries: list[dict[str, Any]]) -> bool:
@@ -486,6 +501,6 @@ def _video(upload: _Upload) -> Video:
         channel=str(entry.get("channel") or found.song.artist),
         duration_s=found.song.duration_s,
         score=found.score,
-        problem="" if upload.released else NO_ALBUM,
+        problem=upload.problem,
         listed_title=str(entry.get("listed_title") or ""),
     )

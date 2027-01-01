@@ -11,6 +11,8 @@ from typing import Any, Optional
 
 from yt_dlp.postprocessor.common import PostProcessor
 
+from song_check import clean_text
+
 
 def _has_value(value: Any) -> bool:
     if isinstance(value, str):
@@ -78,7 +80,8 @@ def prefer_square_thumbnail(info: dict[str, Any]) -> None:
 
     _, selected_index = max(candidates)
     selected = thumbnails.pop(selected_index)
-    thumbnails.append(selected)
+    # Twice, because yt-dlp goes on to the next picture as soon as one fails.
+    thumbnails += [dict(selected), selected]
     if selected.get('url'):
         info['thumbnail'] = selected['url']
 
@@ -91,6 +94,17 @@ class MusicMetadataPreProcessor(PostProcessor):
         self._source_entry = source_entry if isinstance(source_entry, dict) else {}
 
     def run(self, info):
+        for key in ('title', 'track', 'artist', 'album', 'album_artist'):
+            if isinstance(info.get(key), str):
+                info[key] = clean_text(info[key])
+        for key in ('artists', 'album_artists'):
+            if isinstance(info.get(key), list):
+                info[key] = [name for a in info[key] if (name := clean_text(str(a)))]
+        # Without this yt-dlp writes the day of the upload.
+        year = _positive_int(info.get('release_year')) or _positive_int(
+            str(info.get('release_date') or '')[:4])
+        if year:
+            info['meta_date'] = str(year)
         if _has_album_signal(info, self._source_entry):
             number, inline_total = _track_position(info.get('track_number'))
             if number is None:
@@ -112,12 +126,10 @@ class MusicMetadataPreProcessor(PostProcessor):
             if number is not None:
                 info['track_number'] = f'{number}/{total}' if total is not None else number
 
-            if not _has_value(info.get('album')):
-                album = self._source_entry.get('album') or self._source_entry.get(
-                    'playlist_title'
-                )
-                if isinstance(album, str) and album.strip():
-                    info['album'] = album.strip()
+            # Not the title of the playlist, which is no album.
+            album = self._source_entry.get('album')
+            if not _has_value(info.get('album')) and isinstance(album, str) and album.strip():
+                info['album'] = album.strip()
 
         if _is_music_audio(info, self._source_entry):
             prefer_square_thumbnail(info)

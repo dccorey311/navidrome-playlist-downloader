@@ -27,6 +27,7 @@ from yt_dlp.postprocessor.common import PostProcessor
 import ytdl
 from state_store import to_json_compatible
 from naming import SongNamePreProcessor
+from song_check import SongCheckPP, SongGatePP, SquareCoverPP
 from ytdl import (
     Download,
     DownloadInfo,
@@ -172,19 +173,18 @@ class AlbumArtistRegistrationTests(unittest.TestCase):
             result = download._make_youtube_dl({'quiet': True})
 
         self.assertIs(result, fake_ydl)
-        album_artist_call = fake_ydl.add_post_processor.call_args_list[0]
-        postprocessor, = album_artist_call.args
-        self.assertIsInstance(postprocessor, _AlbumArtistPostProcessor)
-        self.assertEqual(album_artist_call.kwargs, {'when': 'pre_process'})
-        metadata_pre_call = fake_ydl.add_post_processor.call_args_list[1]
-        metadata_preprocessor, = metadata_pre_call.args
-        self.assertIsInstance(metadata_preprocessor, MusicMetadataPreProcessor)
-        self.assertEqual(metadata_pre_call.kwargs, {'when': 'pre_process'})
-        # The naming step runs last: the two above read which fields the site supplied.
-        naming_call = fake_ydl.add_post_processor.call_args_list[2]
-        self.assertIsInstance(naming_call.args[0], SongNamePreProcessor)
-        self.assertEqual(naming_call.kwargs, {'when': 'pre_process'})
-        self.assertEqual(fake_ydl.add_post_processor.call_count, 3)
+        registered = [
+            (type(call.args[0]), call.kwargs['when']) for call in fake_ydl.add_post_processor.call_args_list]
+        self.assertEqual([step for step in registered if step[1] == 'pre_process'], [
+            (_AlbumArtistPostProcessor, 'pre_process'),
+            (MusicMetadataPreProcessor, 'pre_process'),
+            # Refused before a file name is claimed or anything is downloaded.
+            (SongGatePP, 'pre_process'),
+            # The naming step runs last: the ones above read which fields the site supplied.
+            (SongNamePreProcessor, 'pre_process'),
+        ])
+        self.assertEqual([step for step in registered if step[1] != 'pre_process'], [
+            (SquareCoverPP, 'before_dl'), (SongCheckPP, 'post_process')])
 
     def test_video_download_does_not_register_postprocessor(self):
         download = _make_test_download()

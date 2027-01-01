@@ -39,6 +39,15 @@ VIDEOS = {
     "ddddddddddd": {"title": "AC/DC - Back In Black", "channel": "acdcVEVO"},
     "eeeeeeeeeee": {"title": "Rain", "channel": "Rain Sounds"},
 }
+# A song without an album is refused, so all of these have one.
+VIDEOS = {video_id: {"album": "Album", **video} for video_id, video in VIDEOS.items()}
+# What must never reach the download folder, and why.
+WRONG = {
+    "fffffffffff": ({"title": "Ana - Song", "channel": "Ana"}, "album"),
+    "ggggggggggg": ({"title": "Ana - Song", "channel": "Ana", "album": "A", "cover": "wide.jpg"}, "square"),
+    "hhhhhhhhhhh": ({"title": "Ana - Song", "channel": "Ana", "album": "A", "cover": "gone.jpg"}, "cover"),
+    "iiiiiiiiiii": ({"title": "Ana - Song", "channel": "Ana", "album": "A", "duration": 9}, "long"),
+}
 
 
 class SiteIE(InfoExtractor):
@@ -47,12 +56,14 @@ class SiteIE(InfoExtractor):
     def _real_extract(self, url):
         port, video_id = self._match_valid_url(url).group("port", "id")
         base = f"http://127.0.0.1:{port}"
+        video = dict(VIDEOS[video_id] if video_id in VIDEOS else WRONG[video_id][0])
+        cover = video.pop("cover", "cover.jpg")
         return {
-            "id": video_id, **VIDEOS[video_id], "webpage_url": f"https://www.youtube.com/watch?v={video_id}",
-            "duration": SECONDS, "description": "More: https://www.youtube.com/watch?v=zzzzzzzzzzz",
+            "id": video_id, "duration": SECONDS, **video, "webpage_url": f"https://www.youtube.com/watch?v={video_id}",
+            "description": "More: https://www.youtube.com/watch?v=zzzzzzzzzzz",
             "formats": [{"format_id": "a", "url": f"{base}/audio.webm", "vcodec": "none", "acodec": "opus",
                          "ext": "webm"}],
-            "thumbnails": [{"url": f"{base}/cover.jpg", "width": 64, "height": 64}],
+            "thumbnails": [{"url": f"{base}/{cover}", "width": 300, "height": 300}],
         }
 
 
@@ -67,8 +78,9 @@ def site(tmp_path_factory):
     ffmpeg = ["ffmpeg", "-v", "error", "-y"]
     subprocess.run([*ffmpeg, "-f", "lavfi", "-i", f"sine=duration={SECONDS}", "-c:a", "libopus",
                     str(root / "audio.webm")], check=True)
-    subprocess.run([*ffmpeg, "-f", "lavfi", "-i", "color=red:size=64x64", "-frames:v", "1",
-                    str(root / "cover.jpg")], check=True)
+    for name, size in (("cover.jpg", "300x300"), ("wide.jpg", "1280x720")):
+        subprocess.run([*ffmpeg, "-f", "lavfi", "-i", f"color=red:size={size}", "-frames:v", "1",
+                        str(root / name)], check=True)
     server = http.server.ThreadingHTTPServer(
         ("127.0.0.1", 0), functools.partial(QuietHandler, directory=str(root)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -92,7 +104,7 @@ def cfg(tmp_path):
     yield config
 
 
-async def download(cfg, site, *ids, feed=None, clip=()):
+async def download(cfg, site, *ids, feed=None, clip=(), fails=False, wanted=None):
     """Queue *ids* (as one playlist or channel, given *feed*) and wait for all of them."""
     make = Download._make_youtube_dl
 
@@ -120,7 +132,7 @@ async def download(cfg, site, *ids, feed=None, clip=()):
         else:
             for n, i in enumerate(ids):
                 await dq.add_music(f"{site}/watch?v={i}" if n == ids.index(i) else f"{site}/watch?v={i}&n={i}",
-                                   *clip)
+                                   *clip, **({"wanted": wanted} if wanted else {}))
         for _ in range(1200):
             # A download leaves the queue a moment before it is among the done.
             if dq.queue.empty() and dq.notifier.completed.await_count == len(ids):
@@ -129,7 +141,7 @@ async def download(cfg, site, *ids, feed=None, clip=()):
         else:
             raise AssertionError("timed out")
     infos = [d.info for _, d in dq.done.items()]
-    assert [i.msg for i in infos if i.status != "finished"] == []
+    assert fails or [i.msg for i in infos if i.status != "finished"] == []
     dq.close()
     return infos
 
@@ -238,3 +250,27 @@ async def test_a_killed_download_process_is_replaced(cfg, site, tmp_path):
     with patch.object(NameClaims, "choose", killed_once):
         await download(cfg, site, "aaaaaaaaaaa")
     assert killed.exists() and songs(cfg) == ["Daft Punk - One More Time.mp3"]
+
+
+@pytest.mark.parametrize("video_id", WRONG)
+async def test_a_song_that_must_not_enter_the_library_leaves_no_trace(cfg, site, video_id):
+    info, = await download(cfg, site, video_id, fails=True)
+    assert info.status == "error" and info.msg.startswith("Held back: ") and WRONG[video_id][1] in info.msg
+    assert info.filename is None and songs(cfg) == []
+
+
+async def test_a_video_that_is_not_the_wanted_song_is_held_back(cfg, site):
+    wanted = {"title": "Get Lucky", "artists": ["Daft Punk"], "duration_ms": SECONDS * 1000}
+    info, = await download(cfg, site, "aaaaaaaaaaa", fails=True, wanted=wanted)
+    assert "another song or version" in info.msg and songs(cfg) == []
+    await download(cfg, site, "ccccccccccc", wanted=wanted)
+    assert songs(cfg) == ["Daft Punk - Get Lucky.mp3"]
+
+
+async def test_a_damaged_earlier_download_is_replaced(cfg, site):
+    await download(cfg, site, "aaaaaaaaaaa")
+    path = os.path.join(cfg.DOWNLOAD_DIR, "Daft Punk - One More Time.mp3")
+    size = os.path.getsize(path)
+    os.truncate(path, size - 20_000)
+    await download(cfg, site, "aaaaaaaaaaa")
+    assert songs(cfg) == ["Daft Punk - One More Time.mp3"] and os.path.getsize(path) == size

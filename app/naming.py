@@ -15,6 +15,7 @@ import os
 import re
 import time
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -262,31 +263,37 @@ class NameClaims:
         except FileNotFoundError:
             pass
 
-    def choose(self, directory: str, stem: str, video_id: str, key: str) -> str:
+    def choose(
+        self, directory: str, stem: str, video_id: str, key: str,
+        usable: Callable[[str], bool] = lambda path: True,
+    ) -> str:
         """The stem to save under, claimed for this download.
 
         Raises AlreadyDownloaded when this same video is already there. Waits
         while another download of this same video is running, since that decides
         it. A name held by a different video is left alone, and this one gets
-        its ID added.
+        its ID added. This video's file is replaced when it isn't *usable*.
         """
         safe_id = sanitize_filename(video_id, restricted=True)[:_MAX_ID_CHARS] or 'video'
         with_id = f'{stem} [{safe_id}]'
         while True:
+            broken = ''
             for candidate in (with_id, stem):
                 path = os.path.join(directory, f'{candidate}.{FILE_EXTENSION}')
                 if os.path.exists(path):
                     found = source_key(path)
                     if found == key or (candidate == with_id and found is None):
-                        raise AlreadyDownloaded(path)
-            for candidate in (stem, with_id):
+                        if usable(path):
+                            raise AlreadyDownloaded(path)
+                        broken = candidate
+            for candidate in (broken,) if broken else (stem, with_id):
                 path = os.path.join(directory, f'{candidate}.{FILE_EXTENSION}')
                 holder = self._try_claim(path, key)
                 if holder == key:
                     break  # this video is being downloaded right now
                 if holder is not None:
                     continue
-                if not os.path.exists(path):
+                if broken or not os.path.exists(path):
                     return candidate
                 # Taken on disk. Look again at whose it is when it appeared
                 # after the check above.
@@ -323,8 +330,12 @@ class NameClaims:
 class SongNamePreProcessor(PostProcessor):
     """Fills in missing artist/song tags and picks the file name, before yt-dlp uses either."""
 
-    def __init__(self, downloader=None, *, directory: str, claims: NameClaims, clip: str = ''):
+    def __init__(
+        self, downloader=None, *, directory: str, claims: NameClaims, clip: str = '',
+        problem: Callable[[str, Any], str] = lambda path, duration: '',
+    ):
         super().__init__(downloader)
+        self._problem = problem
         self._directory = directory
         self._claims = claims
         self._clip = clip
@@ -341,5 +352,6 @@ class SongNamePreProcessor(PostProcessor):
             info[f'meta_{CLIP_TAG}'] = self._clip  # yt-dlp writes these into the file
         info[NAME_FIELD] = self._claims.choose(
             self._directory, file_stem(name), str(info.get('id') or ''),
-            _clip_key(video_key(url, info.get('id')), self._clip))
+            _clip_key(video_key(url, info.get('id')), self._clip),
+            usable=lambda path: not self._problem(path, info.get('duration')))
         return [], info

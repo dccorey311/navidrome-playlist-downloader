@@ -39,6 +39,8 @@ class DownloadOptions:
     sponsorblock: bool = False
     audio_tags: str = 'with_cover'
     video_password: Optional[str] = field(default=None, repr=False)
+    # The playlist songs this video was chosen for (see song_check.wanted_track).
+    wanted: tuple[dict[str, Any], ...] = ()
 
     def __post_init__(self):
         # Own copies, so neither the caller's list/dict nor a later mutation
@@ -89,4 +91,5 @@ class DownloadOptions:
         values = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
         del values['auto_start']
         values['ytdl_options_presets'] = list(self.ytdl_options_presets)
+        values['wanted'] = list(self.wanted)
         return values
