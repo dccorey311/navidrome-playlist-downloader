@@ -245,7 +245,7 @@ def test_songs_are_searched_for_without_the_uploaded_cookies() -> None:
 
 
 def test_cookies_are_used_for_what_cannot_be_read_without_them() -> None:
-    read = Reader(ProviderError("age limit"))
+    read = Reader(ProviderError("age limit", needs_login=True))
     search = SignedOutExtractor(lambda: "cookies.txt", read)
     search("url", {})
     search("url", {})

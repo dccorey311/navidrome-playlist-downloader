@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Callable
 from typing import Any
 
 import yt_dlp
 from feeds import closing_ydl
+from yt_dlp.extractor.youtube import YoutubeMusicSearchURLIE
 
 from navidrome.normalize import (
     clean_channel_name,
@@ -29,7 +31,7 @@ FULL_EXTRACTION_CONCURRENCY = 4
 
 REFUSED_MSG = (
     "YouTube is refusing requests from this server right now. "
-    "Try again later, or upload cookies in the Download tab."
+    "Nothing is wrong with the songs: try again in an hour or so."
 )
 # What yt-dlp reports when YouTube turns the server away, whatever the video.
 _REFUSAL_SIGNS = (
@@ -38,6 +40,18 @@ _REFUSAL_SIGNS = (
     "not a bot",
     "rate-limited",
     "unusual traffic",
+)
+
+# A video or playlist that may be readable with the uploaded cookies...
+_LOGIN_SIGNS = ("sign in", "log in", "login", "private", "members", "age", "does not exist")
+# ...and one that nobody can play here.
+_GONE_SIGNS = (
+    "video unavailable",
+    "not available",
+    "removed",
+    "terminated",
+    "blocked it",
+    "deleted",
 )
 
 Extractor = Callable[[str, dict[str, Any]], dict[str, Any]]
@@ -66,6 +80,60 @@ class _QuietLogger:
         log.debug("yt-dlp error: %s", msg[:200])
 
 
+class MusicSearchIE(YoutubeMusicSearchURLIE):
+    """YouTube Music's search, with all that it lists about a song.
+
+    yt-dlp keeps the title only. The artists, album and length show which results are worth a
+    look, and the explicit mark ("E") is the only thing that tells a song from its clean version.
+    """
+
+    @classmethod
+    def ie_key(cls) -> str:
+        return YoutubeMusicSearchURLIE.ie_key()  # takes its place
+
+    def _music_reponsive_list_entry(self, renderer: dict[str, Any]) -> dict[str, Any] | None:
+        entry = super()._music_reponsive_list_entry(renderer)
+        if not entry or entry.get("ie_key") != "Youtube":
+            return entry
+        try:
+            return {**entry, **_listed_facts(renderer)}
+        except (KeyError, IndexError, TypeError, AttributeError):
+            return entry  # laid out differently: each song is then looked up
+
+
+_LENGTH = re.compile(r"(?:(\d+):)?(\d?\d):(\d\d)")
+
+
+def _listed_facts(renderer: dict[str, Any]) -> dict[str, Any]:
+    """Artists, album, length and explicit mark from the line below a song's title."""
+    columns = [
+        [run["text"] for run in c["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"]]
+        for c in renderer["flexColumns"][:2]
+    ]
+    parts: list[list[str]] = [[]]
+    for text in columns[1]:
+        if text.strip() == "\u2022":
+            parts.append([])
+        else:
+            parts[-1].append(text)
+    facts: dict[str, Any] = {
+        "title": "".join(columns[0]),
+        "artists": [a.strip() for a in parts[0] if a.strip() not in ("", "&", ",")],
+        "explicit": any(
+            badge["musicInlineBadgeRenderer"]["icon"]["iconType"] == "MUSIC_EXPLICIT_BADGE"
+            for badge in renderer.get("badges") or []
+            if "musicInlineBadgeRenderer" in badge
+        ),
+    }
+    if length := _LENGTH.fullmatch("".join(parts[-1]).strip()):
+        hours, minutes, seconds = (int(n or 0) for n in length.groups())
+        facts["duration"] = hours * 3600 + minutes * 60 + seconds
+        parts.pop()
+    if len(parts) > 1:
+        facts["album"] = "".join(parts[1]).strip()
+    return facts
+
+
 def _base_options() -> dict[str, Any]:
     return {
         "quiet": True,
@@ -89,12 +157,16 @@ def ytdlp_extract(
     try:
         # Not ``with YoutubeDL``: that would write the cookies file back.
         with closing_ydl(yt_dlp.YoutubeDL(options)) as ydl:
+            ydl.add_info_extractor(MusicSearchIE())
             info = ydl.extract_info(url, download=False)
     except yt_dlp.utils.YoutubeDLError as exc:
         if is_refusal(str(exc)):
             raise YouTubeRefused(REFUSED_MSG) from exc
+        words = str(exc).lower()
         raise ProviderError(
-            "This YouTube playlist couldn't be read. It may be private, deleted or region-locked."
+            "This YouTube playlist couldn't be read. It may be private, deleted or region-locked.",
+            needs_login=any(re.search(rf"\b{sign}\b", words) for sign in _LOGIN_SIGNS),
+            gone=any(sign in words for sign in _GONE_SIGNS),
         ) from exc
     return ydl.sanitize_info(info) if isinstance(info, dict) else {}
 
@@ -103,8 +175,9 @@ class SignedOutExtractor:
     """Reads YouTube without the uploaded cookies for as long as YouTube lets it.
 
     Signed in, a YouTube Music search can leave out the artist's own track and show covers and
-    remixes instead, so songs are searched for signed out. Cookies are used for what can't be
-    read without them (an age limit), and for everything for a while once YouTube has refused.
+    remixes instead, so songs are only ever searched for signed out. Cookies are used for what
+    can't be read without them (an age limit), and for a while for everything but that search
+    once YouTube has refused. Any other error may pass, so it gets a second try.
     """
 
     REFUSED_FOR_S = 600
@@ -118,17 +191,29 @@ class SignedOutExtractor:
 
     def __call__(self, url: str, extra: dict[str, Any]) -> dict[str, Any]:
         cookiefile = self._cookiefile()
-        if cookiefile is None:
-            return self._extract(url, extra)
+        songs = url.startswith("https://music.youtube.com/search")
+        if cookiefile is None or songs:
+            return self._twice(url, extra)
         if time.monotonic() >= self._signed_in_until:
             try:
-                return self._extract(url, extra)
+                return self._twice(url, extra)
             except YouTubeRefused:
-                log.warning("YouTube refuses searches without cookies; using them for now")
+                log.warning("YouTube refuses requests without cookies; using them for now")
                 self._signed_in_until = time.monotonic() + self.REFUSED_FOR_S
-            except ProviderError:
-                pass
+            except ProviderError as exc:
+                if not exc.needs_login:
+                    raise
         return self._extract(url, extra, cookiefile=cookiefile)
+
+    def _twice(self, url: str, extra: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return self._extract(url, extra)
+        except YouTubeRefused:
+            raise
+        except ProviderError as exc:
+            if exc.needs_login or exc.gone:
+                raise
+        return self._extract(url, extra)
 
 
 def needs_full_extraction(entry: dict[str, Any]) -> bool:

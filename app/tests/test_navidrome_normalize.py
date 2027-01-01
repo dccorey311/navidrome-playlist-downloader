@@ -14,7 +14,6 @@ from navidrome.normalize import (
     split_artist_title,
     split_artists,
     strip_film_credit,
-    version_flags,
 )
 
 
@@ -105,12 +104,6 @@ def test_split_artists_keeps_full_name() -> None:
     assert split_artists("Simon & Garfunkel") == ["Simon & Garfunkel", "Simon", "Garfunkel"]
     assert split_artists("Daft Punk") == ["Daft Punk"]
     assert "Pharrell" in split_artists("Daft Punk feat. Pharrell")
-
-
-def test_version_flags() -> None:
-    assert version_flags("Song (Live at Wembley)") == {"live"}
-    assert version_flags("Song - Acoustic Remix") == {"acoustic", "remix"}
-    assert version_flags("Alive") == frozenset()
 
 
 @pytest.mark.parametrize(

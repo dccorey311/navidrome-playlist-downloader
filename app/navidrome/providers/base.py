@@ -9,7 +9,15 @@ from navidrome.urls import PlaylistRef
 
 
 class ProviderError(Exception):
-    """A user-facing problem reading a playlist (private, not found, layout changed...)."""
+    """A user-facing problem reading a playlist (private, not found, layout changed...).
+
+    ``needs_login``: it can only be read signed in. ``gone``: asking again won't help.
+    """
+
+    def __init__(self, message: str, *, needs_login: bool = False, gone: bool = False) -> None:
+        super().__init__(message)
+        self.needs_login = needs_login
+        self.gone = gone
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +27,7 @@ class SourceTrack:
     album: str | None = None
     duration_ms: int | None = None
     source_id: str | None = None
+    explicit: bool | None = None  # as Spotify marks it; None if unknown
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -27,6 +36,7 @@ class SourceTrack:
             "album": self.album,
             "duration_ms": self.duration_ms,
             "source_id": self.source_id,
+            "explicit": self.explicit,
         }
 
 

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -13,15 +14,19 @@ from rapidfuzz import fuzz
 
 from navidrome.library import Library
 from navidrome.normalize import (
+    album_kinds,
+    is_labelled_clean,
     normalize_artist,
+    normalize_text,
     normalize_title,
     normalize_title_bare,
+    recording_kinds,
     search_title,
     search_title_bare,
     split_artists,
     title_key,
     to_latin,
-    version_flags,
+    version_names,
 )
 from navidrome.providers.base import SourceTrack
 from navidrome.subsonic import Song
@@ -35,8 +40,7 @@ W_TITLE = 0.60
 W_ARTIST = 0.30
 W_DURATION = 0.10
 ALBUM_BONUS = 0.05
-FLAG_PENALTY_CANDIDATE_ONLY = 0.20  # candidate is "live"/"remix"/... but the source is not
-FLAG_PENALTY_SOURCE_ONLY = 0.05  # source asked for a version the candidate is not
+OTHER_RECORDING_PENALTY = 0.20  # one is live, a remix, in another language... the other isn't
 DURATION_FULL_S = 3.0
 DURATION_ZERO_S = 15.0
 
@@ -45,6 +49,7 @@ class MatchStatus(StrEnum):
     MATCHED = "matched"
     UNCERTAIN = "uncertain"
     MISSING = "missing"
+    UNCHECKED = "unchecked"  # YouTube didn't answer, so nobody knows
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +95,8 @@ def artist_similarity(source_artists: list[str], candidate: Song) -> float | Non
     cand_names: list[str] = list(candidate.artists)
     if candidate.artist:
         cand_names += split_artists(candidate.artist)
+    # "\uc9c0\uc624\ub514 (god)" is one artist under two names.
+    cand_names += [part for name in cand_names if "(" in name for part in re.split(r"[()]", name)]
     src_norm = {normalize_artist(a) for a in sources} - {""}
     cand_norm = {normalize_artist(a) for a in cand_names} - {""}
     if not src_norm or not cand_norm:
@@ -106,6 +113,46 @@ def duration_similarity(source_ms: int | None, candidate_s: int | None) -> float
     if diff >= DURATION_ZERO_S:
         return 0.0
     return 1.0 - (diff - DURATION_FULL_S) / (DURATION_ZERO_S - DURATION_FULL_S)
+
+
+def same_version(track: SourceTrack, title: str, album: str = "") -> bool:
+    """Not the Molella Remix for the DaBo Remix, nor one live session for another."""
+    if normalize_text(track.title) == normalize_text(title):
+        return True
+    wanted, found = version_names(track.title), version_names(title)
+    if all(name.isascii() for name in wanted):
+        found = frozenset(n for n in found if n.isascii())  # the title once more in Korean
+
+    def missing(names: frozenset[str], among: frozenset[str]) -> set[str]:
+        return {n for n in names if not any(fuzz.ratio(n, other) >= 80 for other in among)}
+
+    if missing(found, wanted):
+        return False
+    # "Song (Live)" on "Live at Reading" is "Song - Live at Reading".
+    lacks = missing(wanted, found | frozenset(normalize_text(album).split()))
+    artists = set(normalize_text(" ".join(track.artists)).split())
+    return not lacks or (not found and lacks <= artists)
+
+
+def allowed_kinds(wanted: frozenset[str]) -> frozenset[str]:
+    """An acoustic song may well have been played live ("MTV Unplugged")."""
+    return wanted | {"live"} if "acoustic" in wanted else wanted
+
+
+def same_recording(source: SourceTrack, candidate: Song) -> bool:
+    """Whether both are the studio version, or the same live recording, remix or language."""
+
+    def kinds(title: str, album: str) -> frozenset[str]:
+        names = (source.title, source.artists)
+        return recording_kinds(title, *names) | album_kinds(album, *names)
+
+    wanted, found = kinds(source.title, source.album or ""), kinds(candidate.title, candidate.album)
+    return (
+        found <= allowed_kinds(wanted)
+        and recording_kinds(source.title, source.title, source.artists) <= found
+        and same_version(source, candidate.title, candidate.album)
+        and not any(map(is_labelled_clean, (candidate.title, candidate.album)))
+    )
 
 
 def score_candidate(source: SourceTrack, candidate: Song) -> float:
@@ -132,10 +179,8 @@ def score_candidate(source: SourceTrack, candidate: Song) -> float:
         if album >= 0.85:
             score += ALBUM_BONUS * album
 
-    src_flags = version_flags(f"{source.title} {source.album or ''}")
-    cand_flags = version_flags(f"{candidate.title} {candidate.album}")
-    score -= FLAG_PENALTY_CANDIDATE_ONLY * len(cand_flags - src_flags)
-    score -= FLAG_PENALTY_SOURCE_ONLY * len(src_flags - cand_flags)
+    if not same_recording(source, candidate):
+        score -= OTHER_RECORDING_PENALTY
     return round(min(1.0, max(0.0, score)), 4)
 
 
@@ -192,6 +237,12 @@ def match_track(source: SourceTrack, library: Library, threshold: float) -> Matc
         songs.extend(found)
         ranked = rank_candidates(source, songs)
         status = classify(ranked[0].score if ranked else None, threshold)
+        # Many songs share a title, and a name can hide another recording.
+        sure = any(a.strip() for a in source.artists) and (
+            bool(ranked) and same_recording(source, ranked[0].song)
+        )
+        if status is MatchStatus.MATCHED and not sure:
+            status = MatchStatus.UNCERTAIN
 
     for query in build_queries(source):
         rank(library.search(query, SEARCH_COUNT))

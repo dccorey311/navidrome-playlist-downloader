@@ -321,3 +321,61 @@ def test_match_track_finds_other_spellings(source: SourceTrack, wanted: str | No
     else:
         assert result.status is MatchStatus.MATCHED
         assert result.candidates[0].song.id == wanted
+
+
+# --- other versions in the library ------------------------------------------------------
+
+
+def best(wanted: str, *titles: str, album: str = "Album", artists: tuple[str, ...] = ("Ana",)):
+    songs = [
+        Song(id=t, title=t, artist="Ana", artists=("Ana",), album=album, duration_s=200)
+        for t in titles
+    ]
+    return match_track(SourceTrack(wanted, list(artists), None, 200_000), Library(songs), 0.85)
+
+
+@pytest.mark.parametrize(
+    ("wanted", "other"),
+    [
+        ("Song", "Song (Sped Up)"),
+        ("Song", "Song (Spanish Version)"),
+        ("Song", "Song (Karaoke Version)"),
+        ("Song", "Song (Kite Edit)"),
+        ("Song", "Song (Clean)"),
+        ("Song - Live", "Song"),
+        ("Song (Sped Up)", "Song"),
+        ("Song - Kite Remix", "Song"),
+        ("Song - Kite Remix", "Song (Moss Remix)"),
+        ("Song - Live at Reading", "Song (Live at Leeds)"),
+    ],
+)
+def test_another_version_in_the_library_is_not_ticked(wanted, other):
+    result = best(wanted, other)
+    assert result.status is not MatchStatus.MATCHED
+    both = best(wanted, other, wanted)
+    assert both.status is MatchStatus.MATCHED and both.candidates[0].song.title == wanted
+
+
+@pytest.mark.parametrize("album", ["MTV Unplugged", "Karaoke Hits", "Live at Leeds", "Album [Clean]"])
+def test_a_song_on_an_album_of_other_versions_is_not_ticked(album):
+    assert best("Song", "Song", album=album).status is not MatchStatus.MATCHED
+
+
+@pytest.mark.parametrize(
+    ("wanted", "same"),
+    [
+        ("Song", "Song (Radio Edit)"),
+        ("Song - 2011 Remaster", "Song"),
+        ("Song - Kite Remix Radio Edit", "Song (Kite Remix) (Radio Edit)"),
+        ("Live Forever", "Live Forever"),
+        ("Song - Live", "Song (Live)"),
+        ("Come Clean", "Come Clean"),
+    ],
+)
+def test_the_same_version_in_the_library_is_ticked(wanted, same):
+    assert best(wanted, same).status is MatchStatus.MATCHED
+    assert best(wanted, same, album="Live Through This").status is MatchStatus.MATCHED
+
+
+def test_a_song_without_an_artist_is_never_ticked():
+    assert best("Song", "Song", artists=()).status is MatchStatus.UNCERTAIN

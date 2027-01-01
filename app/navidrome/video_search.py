@@ -1,19 +1,23 @@
 """Finds a song on YouTube and scores the results like library songs.
 
-A search is one quick request; looking a single video up takes several seconds. Only a look
-shows the album, though, and a video without one reaches the library as "[Unknown Album]" with a
-widescreen picture for a cover. So YouTube Music's songs are looked up first, and the artist's
-video is taken, by what the search itself says, only when none of them is the released track.
+A song is only found if it is the released track: a video has no album, so it would reach the
+library as "[Unknown Album]" with a widescreen picture for a cover. YouTube Music lists artists,
+album, length and the explicit mark of its songs, which shows the ones worth a look. The look
+takes several seconds and settles it: what it says is what the file will say.
+
+A censored version is never found. Whatever isn't found says why.
 """
 
 from __future__ import annotations
 
 import asyncio
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import Any
 from urllib.parse import quote_plus
+
+from rapidfuzz import fuzz
 
 from navidrome.matcher import (
     MIN_ARTIST,
@@ -21,21 +25,29 @@ from navidrome.matcher import (
     UNCERTAIN_FLOOR,
     MatchStatus,
     ScoredCandidate,
+    allowed_kinds,
     artist_similarity,
     build_queries,
     duration_similarity,
     same_title,
+    same_version,
     score_candidate,
     title_similarity,
 )
 from navidrome.normalize import (
+    album_kinds,
     clean_channel_name,
     clean_youtube_title,
     expose_extras,
     guests,
+    is_labelled_clean,
+    named_guests,
     normalize_text,
+    other_script_parts,
     recording_kinds,
+    search_title,
     search_title_bare,
+    strip_clean_label,
     strip_film_credit,
 )
 from navidrome.providers.base import ProviderError, SourceTrack
@@ -58,10 +70,29 @@ VIDEO_OPTIONS = {
 
 _LYRICS = re.compile(r"lyric|letra|paroles|karaoke|traduc")
 _FILMED = re.compile(r"\b(?:video|videoclip|clip|mv)\b")
-# Not "Live Through This", which is a studio album.
-_LIVE_ALBUM = re.compile(
-    r"\blive (?:at|in|from|on)\b|\blive(?: \d{4})?$|\bunplugged\b|\bin concert\b"
-)
+
+
+class Why(IntEnum):
+    """Why a song wasn't found; of several reasons, the highest says most."""
+
+    NOTHING = 0
+    ARTIST = 1
+    VERSION = 2
+    LENGTH = 3
+    CLEAN = 4
+
+
+_REASONS = {
+    Why.NOTHING: "YouTube has no song with this name and artist.",
+    Why.ARTIST: "YouTube only has songs with this name by another artist.",
+    Why.VERSION: "YouTube only has other versions, such as a live recording, a remix or a cover.",
+    Why.LENGTH: "What YouTube has differs in length, so it is probably another recording.",
+    Why.CLEAN: "YouTube only has a clean version of this song.",
+}
+NO_ALBUM = "It has no album, so it would show up as [Unknown Album] and without a proper cover."
+MAYBE_CLEAN = "YouTube doesn't say whether this is the explicit or the clean version."
+UNSURE = "The name, artist or length isn't quite the same, so this needs a look."
+UNREAD = "YouTube couldn't be read, so nobody knows whether it has this song. Search again."
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +102,8 @@ class Video:
     channel: str
     duration_s: int | None
     score: float
+    problem: str = ""  # why it must not be downloaded
+    listed_title: str = ""  # what YouTube Music's search calls it, if that is different
 
     def to_public(self) -> dict[str, Any]:
         return {
@@ -79,19 +112,28 @@ class Video:
             "channel": self.channel,
             "duration_s": self.duration_s,
             "score": self.score,
+            "problem": self.problem,
             "url": watch_url(self.id),
         }
 
 
 @dataclass(frozen=True, slots=True)
 class VideoMatch:
-    """``matched`` is found, ``uncertain`` needs a look, ``missing`` has no choices."""
+    """``matched`` is found, ``uncertain`` needs a look, ``missing`` has no choices.
+
+    ``unchecked`` is none of these: YouTube didn't answer. All but ``matched`` have a reason.
+    """
 
     status: MatchStatus
     choices: tuple[Video, ...] = ()
+    reason: str = ""
 
     def to_public(self) -> dict[str, Any]:
-        return {"status": self.status.value, "choices": [v.to_public() for v in self.choices]}
+        return {
+            "status": self.status.value,
+            "choices": [v.to_public() for v in self.choices],
+            "reason": self.reason,
+        }
 
 
 def watch_url(video_id: str) -> str:
@@ -106,12 +148,13 @@ class Uploader(IntEnum):
 
 @dataclass(frozen=True, slots=True)
 class _Upload:
-    """A video that may be the song. ``certain``: it is the very recording, from the artist."""
+    """A video that may be the song, and nothing but the song if there is no ``doubt``."""
 
     entry: dict[str, Any]
     found: ScoredCandidate
     uploader: Uploader
-    certain: bool
+    recording: bool  # the very recording, from the artist
+    doubt: str
     released: bool  # the track of an album or single, not a video of the song
     lyrics: bool  # somebody else's lyric video
     order: tuple[Any, ...]  # best first
@@ -156,9 +199,38 @@ def _same_name(track: SourceTrack, entry: dict[str, Any]) -> bool:
     named = entry_to_track({**only_title, "title": expose_extras(str(entry.get("title") or ""))})
     if named is None:
         return False
-    title = strip_film_credit(named.title)
+    titles = [named.title]
+    if entry.get("album"):  # the title of a released track is never "Artist - Song"
+        titles.append(str(entry.get("title") or ""))
     wanted = strip_film_credit(track.title)
-    return any(same_title(name, title) for name in (wanted, search_title_bare(wanted)))
+    return any(
+        same_title(name, strip_film_credit(title))
+        for name in (wanted, search_title_bare(wanted))
+        for title in titles
+    )
+
+
+def _same_in_another_script(track: SourceTrack, title: str) -> bool:
+    """ "Hug" and "Hug \ud3ec\uc639" are one song; "Hug (Live)" is another recording."""
+    if normalize_text(track.title) == normalize_text(title):
+        return True
+    wanted = {normalize_text(n) for n in (track.title, *other_script_parts(track.title))} - {""}
+    # What is in brackets can be another song's name: "Gunjou (\u591c)" isn't "\u591c".
+    plain = re.sub(r"[\(\[\uff08][^\)\]\uff09]*[\)\]\uff09]", " ", title)
+    found = {normalize_text(n) for n in (title, *other_script_parts(title)[:1])}
+    found |= {normalize_text(n) for n in (plain, *other_script_parts(plain))}
+    return bool(wanted & (found - {""}))
+
+
+def _guests_present(track: SourceTrack, entry: dict[str, Any]) -> bool:
+    """The song with its guest and the one without are two recordings."""
+    credits = [str(a) for a in entry.get("artists") or []]
+    if not credits:
+        return True
+    credited = normalize_text(" ".join([*credits, str(entry.get("title") or "")]))
+    named = normalize_text(" ".join(named_guests(track.title)))
+    names = (normalize_text(artist) for artist in track.artists)
+    return all(fuzz.partial_ratio(n, credited) >= 80 for n in names if n and n in named)
 
 
 def _kinds(track: SourceTrack, *texts: Any) -> frozenset[str]:
@@ -172,80 +244,157 @@ def _other_guests(track: SourceTrack, title: str) -> bool:
     return any(normalize_text(name) not in known for name in guests(clean_youtube_title(title)))
 
 
-def _allowed(wanted: frozenset[str]) -> frozenset[str]:
-    """An acoustic song may well have been played live ("MTV Unplugged")."""
-    return wanted | {"live"} if "acoustic" in wanted else wanted
+def _must_be_explicit(track: SourceTrack) -> bool:
+    """A playlist with the clean version is given the real one."""
+    return bool(track.explicit) or is_labelled_clean(track.title)
 
 
-def _judge(track: SourceTrack, entry: dict[str, Any], threshold: float) -> _Upload | None:
-    """What to make of a video; None if it is another recording and must not be offered."""
-    song = _as_song(entry, track)
-    if song is None:
-        return None
-    wanted = _kinds(track, track.title)
+def _is_clean(entry: dict[str, Any], must_be_explicit: bool) -> bool:
+    names = (entry.get("title"), entry.get("listed_title"), entry.get("album"))
+    if entry.get("explicit") is not True and any(is_labelled_clean(str(n or "")) for n in names):
+        return True
+    return must_be_explicit and entry.get("explicit") is False
+
+
+def _judge(
+    track: SourceTrack, entry: dict[str, Any], threshold: float, *, must_be_explicit: bool = False
+) -> _Upload | Why:
+    """What to make of a video; or why it is another recording and must not be offered."""
     title = str(entry.get("title") or "")
-    channel = entry.get("channel") or entry.get("uploader")
-    kinds = _kinds(track, title, entry.get("track"), song.artist)
-    kinds |= _kinds(track, channel) - {"live"}  # "Live Nation" says nothing about the video
-    if _LIVE_ALBUM.search(normalize_text(str(entry.get("album") or ""))):
-        kinds |= {"live"}
-    if kinds - _allowed(wanted):
-        return None
+    listed = str(entry.get("listed_title") or title)
+    # YouTube translates titles, so the two can differ.
+    same = _same_in_another_script(track, listed)
+    artists = [str(a) for a in entry.get("artists") or []]
+    channel = str(entry.get("channel") or entry.get("uploader") or "")
+    if same and not artists:
+        artists = [clean_channel_name(channel)]
+    elif artists and channel.endswith(" - Topic"):
+        # The artist's own channel can have the name in the other script.
+        artists.append(clean_channel_name(channel))
+    song = _as_song({**entry, "artists": artists} if artists else entry, track)
+    if song is None:
+        return Why.NOTHING
+    if same:
+        song = replace(song, title=track.title)
 
-    length = duration_similarity(track.duration_ms, song.duration_s)
+    if title_similarity(track.title, song.title) < MIN_LIKELY_TITLE:
+        return Why.NOTHING
     artist = artist_similarity(track.artists, song)
+    if artist is not None and artist < MIN_LIKELY_ARTIST:
+        return Why.ARTIST
+
+    wanted = _kinds(track, track.title)
+    kinds = _kinds(track, title, listed, None if same else entry.get("track"), song.artist)
+    kinds |= _kinds(track, channel) - {"live"}  # "Live Nation" says nothing about the video
+    album = str(entry.get("album") or "").strip()
+    of_album = album_kinds(album, track.title, track.artists)
+    # A version that the playlist names is often on an album of remixes.
+    kinds |= of_album & {"cover", "instrumental"} if wanted else of_album
+    if kinds - allowed_kinds(wanted):
+        return Why.VERSION
+    length = duration_similarity(track.duration_ms, song.duration_s)
     score = score_candidate(track, song)
-    if length == 0 or (artist is not None and artist < MIN_LIKELY_ARTIST):
-        return None
-    if title_similarity(track.title, song.title) < MIN_LIKELY_TITLE or score < UNCERTAIN_FLOOR:
-        return None
+    if length == 0:
+        return Why.LENGTH
+    if score < UNCERTAIN_FLOOR:
+        return Why.NOTHING
+    if _is_clean(entry, must_be_explicit):
+        return Why.CLEAN
 
     uploader = _uploader(track, entry, artist or 0)
     exact = (
         (length is None or length == 1)
         and wanted <= kinds
-        and _same_name(track, entry)
+        and (same or _same_name(track, entry))
+        and any(same_version(track, name, album) for name in (title, listed))
+        and _guests_present(track, entry)
         and not _other_guests(track, title)
     )
-    words = normalize_text(title)
-    certain = (
+    recording = (
         exact
         and uploader is not Uploader.SOMEBODY
         and artist is not None
         and artist >= MIN_ARTIST
         and score >= threshold
     )
-    released = bool(str(entry.get("album") or "").strip())
+    released = bool(album)
+    doubt = ""
+    if not released:
+        doubt = NO_ALBUM
+    elif not recording:
+        doubt = UNSURE
+    elif must_be_explicit and entry.get("explicit") is not True:
+        doubt = MAYBE_CLEAN
+    words = normalize_text(title)
     lyrics = uploader is Uploader.SOMEBODY and bool(_LYRICS.search(f"{words} {channel}".lower()))
     order = (
-        not certain,
-        not (certain and released),
+        bool(doubt),
+        not recording,
+        not released,
         -uploader,
         lyrics,
         not exact,
+        entry.get("explicit") is not True,
         bool(_FILMED.search(words)),  # the plain song rather than its music video
         -score,
         -(length or 0),
     )
-    return _Upload(entry, ScoredCandidate(song, score), uploader, certain, released, lyrics, order)
+    found = ScoredCandidate(song, score)
+    return _Upload(entry, found, uploader, recording, doubt, released, lyrics, order)
 
 
-async def find_videos(track: SourceTrack, extract: Extractor, threshold: float) -> VideoMatch:
-    """Look *track* up on YouTube Music, and on YouTube if the released track isn't there.
+def _has_explicit_twin(track: SourceTrack, entries: list[dict[str, Any]]) -> bool:
+    """Whether the same song is marked explicit: what isn't marked is then a clean version."""
+    timeless = replace(track, duration_ms=None)
+    for entry in entries:
+        if entry.get("explicit") is True:
+            judged = _judge(timeless, _as_listed(entry), 0)
+            if isinstance(judged, _Upload) and judged.recording:
+                return True
+    return False
 
-    Only the artist's own upload of the very recording is ``matched``. Other uploads of it are
+
+def _as_listed(entry: dict[str, Any]) -> dict[str, Any]:
+    """A song in YouTube Music's list, which names its artists but no channel."""
+    artists = entry.get("artists") or [""]
+    return {"channel": artists[0], "channel_is_verified": True, **entry}
+
+
+def fits(track: SourceTrack, info: dict[str, Any], listed_title: str = "") -> bool:
+    """Whether a video is the song that somebody chose it for, going by what it says now."""
+    judged = _judge(_plain(track), {**info, "listed_title": listed_title}, 0)
+    return isinstance(judged, _Upload)
+
+
+def _plain(track: SourceTrack) -> SourceTrack:
+    return replace(track, title=strip_clean_label(track.title))
+
+
+async def find_videos(source: SourceTrack, extract: Extractor, threshold: float) -> VideoMatch:
+    """Look a song up on YouTube Music, and on YouTube if the released track isn't there.
+
+    Only the released track of the very recording is ``matched``. Other uploads of it are
     ``uncertain``, and other recordings (live, sped up, covers...) are left out.
 
-    A search or video that fails counts as not found; only :class:`YouTubeRefused` is raised.
+    Only :class:`YouTubeRefused` is raised. After any other failed request a song that isn't
+    found is ``unchecked``.
     """
-    query = build_queries(track)[0]
+    track = _plain(source)
+    must_be_explicit = _must_be_explicit(source)
+    failed = False
+    whys = {Why.NOTHING}
+    seen: list[dict[str, Any]] = []  # all that was listed
+    looked_up: dict[str, dict[str, Any]] = {}
+    uploads: list[_Upload] = []
 
     async def get(url: str, options: dict[str, Any]) -> dict[str, Any]:
+        nonlocal failed
         try:
             return await asyncio.to_thread(extract, url, options)
         except YouTubeRefused:
             raise
-        except ProviderError:
+        except ProviderError as exc:
+            failed = failed or not exc.gone
             return {}
 
     async def search(url: str) -> list[dict[str, Any]]:
@@ -253,47 +402,80 @@ async def find_videos(track: SourceTrack, extract: Extractor, threshold: float) 
         return [e for e in found if isinstance(e, dict) and e.get("id")]
 
     def judge(entries: list[dict[str, Any]]) -> list[_Upload]:
-        judged = (_judge(track, entry, threshold) for entry in entries)
-        return sorted((u for u in judged if u), key=lambda upload: upload.order)
+        good = []
+        for entry in entries:
+            judged = _judge(track, entry, threshold, must_be_explicit=must_be_explicit)
+            if isinstance(judged, _Upload):
+                good.append(judged)
+            else:
+                whys.add(judged)
+        return sorted(good, key=lambda upload: upload.order)
 
-    # Results of YouTube Music have nothing but a title, so these have to be looked up.
-    music = await search(f"https://music.youtube.com/search?q={quote_plus(query)}#songs")
-    allowed = _allowed(_kinds(track, track.title))
-    titles = [
-        (not same_title(track.title, title), str(entry["id"]))
-        for entry in music
-        if (title := str(entry.get("title") or ""))
-        and title_similarity(track.title, title) >= MIN_LIKELY_TITLE
-        and _kinds(track, title) <= allowed
-    ]
-    songs = [video_id for _, video_id in sorted(titles, key=lambda t: t[0])]
+    async def look(listed: list[dict[str, Any]]) -> VideoMatch | None:
+        """Look the best ones up until one of them is the song."""
+        nonlocal uploads
+        new = {str(e["id"]): e for e in listed if str(e["id"]) not in looked_up}
+        for video_id, entry in list(new.items())[:LOOKUPS]:
+            video = await get(watch_url(video_id), VIDEO_OPTIONS)
+            if video:
+                known = {"listed_title": entry.get("title"), "explicit": entry.get("explicit")}
+                looked_up[video_id] = {**video, **known}
+            uploads = judge(list(looked_up.values()))
+            if uploads and not uploads[0].doubt:
+                return VideoMatch(MatchStatus.MATCHED, (_video(uploads[0]),))
+        return None
 
-    looked_up: dict[str, dict[str, Any]] = {}
-    uploads: list[_Upload] = []
-    for video_id in list(dict.fromkeys(songs))[:LOOKUPS]:
-        looked_up[video_id] = await get(watch_url(video_id), VIDEO_OPTIONS)
-        uploads = judge(list(looked_up.values()))
-        if uploads and uploads[0].certain and uploads[0].released:
-            return VideoMatch(MatchStatus.MATCHED, (_video(uploads[0]),))
+    async def music(words: str) -> VideoMatch | None:
+        nonlocal must_be_explicit
+        listed = await search(f"https://music.youtube.com/search?q={quote_plus(words)}#songs")
+        seen.extend(listed)
+        must_be_explicit = must_be_explicit or _has_explicit_twin(track, seen)
+        known = [_as_listed(e) for e in listed if e.get("artists")]
+        # Without the artists there is only the title to go by.
+        unknown = [e for e in listed if not e.get("artists") and _may_be(track, e)]
+        unknown.sort(key=lambda e: _unlike(track, str(e.get("title") or "")))
+        return await look([upload.entry for upload in judge(known)] + unknown)
 
-    # No released track. The artist's own upload will do, and needs no look.
-    if uploads and uploads[0].certain:
-        return VideoMatch(MatchStatus.MATCHED, (_video(uploads[0]),))
-    results = judge(await search(f"ytsearch{RESULTS}:{query}"))
-    if results and results[0].certain and results[0].uploader is Uploader.ARTIST:
-        return VideoMatch(MatchStatus.MATCHED, (_video(results[0]),))
-
-    found = [upload.found.song.id for upload in results]
-    for video_id in [i for i in found if i not in looked_up][:LOOKUPS]:
-        looked_up[video_id] = await get(watch_url(video_id), VIDEO_OPTIONS)
-        uploads = judge(list(looked_up.values()))
-        if uploads and uploads[0].certain:
-            return VideoMatch(MatchStatus.MATCHED, (_video(uploads[0]),))
+    queries = _queries(track)
+    for query in queries:
+        if match := await music(query):
+            return match
+    results = judge(await search(f"ytsearch{RESULTS}:{queries[0]}"))
+    if match := await look([upload.entry for upload in results]):
+        return match
 
     # Other people's lyric videos are a last resort.
     choices = [u for u in uploads if not u.lyrics] or uploads
-    status = MatchStatus.UNCERTAIN if choices else MatchStatus.MISSING
-    return VideoMatch(status, tuple(_video(upload) for upload in choices[:TOP_N]))
+    if failed:
+        status, reason = MatchStatus.UNCHECKED, UNREAD
+    elif choices:
+        status, reason = MatchStatus.UNCERTAIN, choices[0].doubt
+    else:
+        status, reason = MatchStatus.MISSING, _REASONS[max(whys)]
+    return VideoMatch(status, tuple(_video(upload) for upload in choices[:TOP_N]), reason)
+
+
+def _queries(track: SourceTrack) -> list[str]:
+    """The song as the playlist has it, then with the second artist or without the version."""
+    first = build_queries(track)[0]
+    if len(track.artists) > 1:
+        second = f"{' '.join(track.artists[:2])} {search_title(track.title)}"
+    else:
+        second = " ".join([*track.artists, search_title_bare(track.title)])
+    return [first] if second.lower() == first.lower() else [first, second]
+
+
+def _may_be(track: SourceTrack, entry: dict[str, Any]) -> bool:
+    title = str(entry.get("title") or "")
+    named = _same_in_another_script(track, title)
+    if not named and title_similarity(track.title, title) < MIN_LIKELY_TITLE:
+        return False
+    return _kinds(track, title) <= allowed_kinds(_kinds(track, track.title))
+
+
+def _unlike(track: SourceTrack, title: str) -> tuple[bool, bool]:
+    same = same_title(track.title, title) or _same_in_another_script(track, title)
+    return not same, not same_version(track, title)
 
 
 def _video(upload: _Upload) -> Video:
@@ -304,4 +486,6 @@ def _video(upload: _Upload) -> Video:
         channel=str(entry.get("channel") or found.song.artist),
         duration_s=found.song.duration_s,
         score=found.score,
+        problem="" if upload.released else NO_ALBUM,
+        listed_title=str(entry.get("listed_title") or ""),
     )

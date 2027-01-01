@@ -115,7 +115,7 @@ async def test_a_clear_match_is_found(youtube):
     assert match.status is MatchStatus.MATCHED
     assert match.choices[0].to_public() == {
         "id": "good", "title": "Slow Weather", "channel": "Ana Ruiz", "duration_s": 200,
-        "score": 1.0, "url": "https://www.youtube.com/watch?v=good",
+        "score": 1.0, "problem": "", "url": "https://www.youtube.com/watch?v=good",
     }
     assert youtube.calls == [
         "https://music.youtube.com/search?q=Ana+Ruiz+Slow+Weather#songs",
@@ -148,17 +148,18 @@ async def test_nothing_more_is_looked_up_after_a_clear_match(youtube):
     assert looked_up(youtube) == ["v0"]
 
 
-async def test_the_artists_own_video_needs_no_look(youtube):
-    query = "Ana Ruiz Slow Weather"
+async def test_the_artists_own_video_is_never_ticked_without_an_album(youtube):
+    """It would be "[Unknown Album]" with a widescreen cover, however sure it is the song."""
     youtube.add(
-        query,
+        "Ana Ruiz Slow Weather",
         video("copy", "Ana Ruiz - Slow Weather", "Lyrics Planet"),
         video("own", "Ana Ruiz - Slow Weather (Official Audio)", "Ana Ruiz", channel_is_verified=True),
         plain=True,
     )
     match = await find(youtube)
-    assert match.status is MatchStatus.MATCHED and match.choices[0].id == "own"
-    assert looked_up(youtube) == []
+    assert match.status is MatchStatus.UNCERTAIN and "album" in match.reason
+    assert match.choices[0].id == "own" and match.choices[0].problem
+    assert looked_up(youtube)[0] == "own"
 
 
 async def test_the_released_track_beats_the_artists_music_video(youtube):
@@ -209,7 +210,7 @@ async def test_somebody_elses_sped_up_remix_is_never_the_song(youtube):
 async def test_a_doubtful_search_result_is_looked_into(youtube, doubtful):
     query = "Ana Ruiz Slow Weather"
     youtube.add(query, doubtful, plain=True)
-    youtube.add(query, video("song", "Slow Weather", "Ana Ruiz"))
+    youtube.add(query, video("song", "Slow Weather", "Ana Ruiz", album="Harbor"))
     assert [c.id for c in (await find(youtube)).choices] == ["song"]
 
 
@@ -284,18 +285,20 @@ async def test_other_peoples_lyric_videos_are_the_last_resort(youtube):
               description="Provided to YouTube by Harbor Music"),
     ],
 )
-async def test_the_artists_uploads_are_found(youtube, good):
-    youtube.add("Ana Ruiz Slow Weather", good)
-    youtube.add("Ana Ruiz Slow Weather", good, plain=True)
-    match = await find(youtube)
-    assert match.status is MatchStatus.MATCHED and match.choices[0].id == "x"
+async def test_the_artists_uploads_are_found_if_they_have_an_album(youtube, good):
+    for more, status in (({"album": "Harbor"}, MatchStatus.MATCHED), ({}, MatchStatus.UNCERTAIN)):
+        youtube.add("Ana Ruiz Slow Weather", {**good, **more})
+        youtube.add("Ana Ruiz Slow Weather", {**good, **more}, plain=True)
+        match = await find(youtube)
+        assert match.status is status and match.choices[0].id == "x"
+        assert bool(match.choices[0].problem) is (not more)
 
 
 async def test_the_plain_song_beats_its_music_video(youtube):
     youtube.add(
         "Ana Ruiz Slow Weather",
         video("clip", "Ana Ruiz - Slow Weather (Official Video)", "Ana Ruiz", channel_is_verified=True),
-        video("song", "Slow Weather", "Ana Ruiz", channel_is_verified=True),
+        video("song", "Slow Weather", "Ana Ruiz", channel_is_verified=True, album="Harbor"),
         plain=True,
     )
     assert [c.id for c in (await find(youtube)).choices] == ["song"]
@@ -304,7 +307,7 @@ async def test_the_plain_song_beats_its_music_video(youtube):
 async def test_altered_songs_do_not_use_up_the_lookups(youtube):
     query = "Ana Ruiz Slow Weather"
     altered = [video(f"v{i}", "Slow Weather (Sped Up)", "Ana Ruiz") for i in range(5)]
-    youtube.add(query, *altered, video("song", "Slow Weather", "Ana Ruiz"))
+    youtube.add(query, *altered, video("song", "Slow Weather", "Ana Ruiz", album="Harbor"))
     assert (await find(youtube)).status is MatchStatus.MATCHED
     assert looked_up(youtube) == ["song"]
 
@@ -312,7 +315,8 @@ async def test_altered_songs_do_not_use_up_the_lookups(youtube):
 async def test_plain_youtube_is_asked_when_youtube_music_is_unsure(youtube):
     query = "Ana Ruiz Slow Weather"
     youtube.add(query, video("long", "Slow Weather", "Ana Ruiz", 210))
-    youtube.add(query, video("own", "Ana Ruiz - Slow Weather", "Ana Ruiz", **UNTAGGED), plain=True)
+    own = video("own", "Slow Weather", "Ana Ruiz", album="Harbor")
+    youtube.add(query, own, plain=True)
     match = await find(youtube)
     assert match.status is MatchStatus.MATCHED and match.choices[0].id == "own"
 
@@ -332,7 +336,7 @@ async def test_plain_youtube_is_asked_when_youtube_music_is_unsure(youtube):
 )
 async def test_the_version_that_the_playlist_names(youtube, wanted, title, status):
     track = SourceTrack(wanted, ["Ana Ruiz"], None, 200_000)
-    youtube.add(f"Ana Ruiz {wanted}", video("x", title, "Ana Ruiz"), plain=True)
+    youtube.add(f"Ana Ruiz {wanted}", video("x", title, "Ana Ruiz", album="Harbor"), plain=True)
     assert (await find(youtube, track)).status is status
 
 
@@ -340,7 +344,7 @@ async def test_the_studio_version_beats_a_live_one(youtube):
     youtube.add(
         "Ana Ruiz Slow Weather",
         video("live", "Slow Weather (Live)", "Ana Ruiz"),
-        video("studio", "Slow Weather", "Ana Ruiz"),
+        video("studio", "Slow Weather", "Ana Ruiz", album="Harbor"),
     )
     match = await find(youtube)
     assert match.status is MatchStatus.MATCHED and match.choices[0].id == "studio"
@@ -352,7 +356,7 @@ async def test_plain_youtube_is_asked_when_youtube_music_has_nothing_like_it(you
     youtube.add(
         query,
         {"id": "clip", "title": "Ana Ruiz - Slow Weather (Official Video)", "channel": "AnaRuizVEVO",
-         "duration": 201},
+         "duration": 201, "album": "Harbor"},
         plain=True,
     )
     match = await find(youtube)
@@ -501,7 +505,7 @@ async def test_one_video_that_cannot_be_queued_does_not_stop_the_rest(youtube):
 
 
 async def test_spotify_songs_are_searched_and_nothing_is_queued_before_asked(youtube):
-    youtube.add("Nobody One", video("one", "One", "Nobody"))
+    youtube.add("Nobody One", video("one", "One", "Nobody", album="A"))
     youtube.add("Nobody Two", video("two", "Two", "Nobody", 210))
     async with page(songs("One", "Two", "Three"), youtube) as p:
         await p.open(SPOTIFY)
@@ -534,7 +538,7 @@ async def test_spotify_songs_are_searched_and_nothing_is_queued_before_asked(you
 async def test_a_few_songs_at_a_time_and_a_failure_stops_nothing(youtube):
     titles = [f"Song{i}" for i in range(9)]
     for i, title in enumerate(titles):
-        youtube.add(f"Nobody {title}", video(f"v{i}", title, "Nobody"))
+        youtube.add(f"Nobody {title}", video(f"v{i}", title, "Nobody", album="A"))
     youtube.fail["Nobody Song2"] = ProviderError("odd page")
     async with page(songs(*titles), youtube) as p:
         await p.open(SPOTIFY)

@@ -5,9 +5,6 @@ from __future__ import annotations
 import re
 import unicodedata
 
-# Words that change *which recording* a track is. Only penalised when one side lacks them.
-VERSION_FLAGS = ("live", "remix", "instrumental", "acoustic")
-
 _DASHES = re.compile(r"[\u2010-\u2015\u2212]")
 _FEAT_WORD = r"(?:feat\.?|ft\.?|featuring|with)"
 _FEAT_BRACKET = re.compile(rf"[\(\[]\s*{_FEAT_WORD}\s[^\)\]]*[\)\]]", re.IGNORECASE)
@@ -15,12 +12,14 @@ _FEAT_TRAILING = re.compile(r"\s(?:feat\.?|ft\.?|featuring)\s.*$", re.IGNORECASE
 _VERSION_WORDS = (
     r"remaster(?:ed)?|re-?master|radio edit|edit|single version|album version|version|"
     r"deluxe(?: edition)?|expanded edition|edition|live|mono|stereo|explicit|clean|"
-    r"bonus track|original mix|extended mix|mix|remix|anniversary|demo|instrumental|acoustic"
+    r"bonus track|original(?=\s*(?:[\)\]]|$))|original mix|"
+    r"extended mix|mix|remix|anniversary|demo|instrumental|acoustic"
 )
 _VERSION_BRACKET = re.compile(
     rf"\s*[\(\[][^\)\]]*\b(?:{_VERSION_WORDS})\b[^\)\]]*[\)\]]", re.IGNORECASE
 )
-_VERSION_DASH = re.compile(rf"\s+-\s+[^-]*\b(?:{_VERSION_WORDS})\b.*$", re.IGNORECASE)
+# A hyphen inside a word ("A-Trak Remix") doesn't end the version.
+_VERSION_DASH = re.compile(rf"\s+-\s+(?:(?!\s-\s).)*\b(?:{_VERSION_WORDS})\b.*$", re.IGNORECASE)
 _ANY_BRACKET = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]")
 _NON_WORD = re.compile(r"[^\w\s]|_")
 _SPACES = re.compile(r"\s+")
@@ -77,11 +76,6 @@ def strip_versions(text: str) -> str:
         text = _VERSION_BRACKET.sub("", text)
         text = _VERSION_DASH.sub("", text)
     return text.strip()
-
-
-def version_flags(text: str) -> frozenset[str]:
-    folded = fold(text)
-    return frozenset(w for w in VERSION_FLAGS if re.search(rf"\b{w}\b", folded))
 
 
 def normalize_title(title: str) -> str:
@@ -184,16 +178,47 @@ _RECORDINGS = {
     r"kidz bop|lullaby|music box|8 bit|parody|reaction|tutorial|lesson",
     "unfinished": r"demo|snippet|teaser|trailer|preview|full album|just dance|behind the scenes|"
     r"making of|interview",
-    "rerecorded": r"re ?recorded|re ?recording",
+    "rerecorded": r"re ?recorded|re ?recording|re ?enregistrement",
 }
 _RECORDING = {kind: re.compile(rf"\b(?:{words})\b") for kind, words in _RECORDINGS.items()}
 # "Spanish Version" and "Tiesto Edit" are other recordings; "Album Version" is the song itself.
 _OTHER_VERSION = re.compile(
     r"\b(?!(?:album|single|radio|original|main|standard|full|explicit|clean|official|video|audio|"
-    r"lyrics?|music|soundtrack|film|movie|lp|hd|hq|4k|uk|us|mono|stereo|"
+    r"lyrics?|music|remix|soundtrack|film|movie|lp|hd|hq|4k|uk|us|mono|stereo|"
     r"remaster(?:ed)?|short(?:ened)?|this|the|\d{4}) )"
-    r"\w+ (?:version|edit|mix)\b"
+    r"\w+ (?:version|ver|edit|mix)\b"
 )
+# What an album of other recordings is called. Fewer words than for a title: "Slow Down" and
+# "Lullaby" are ordinary albums, and so is "Live Through This".
+_ALBUMS = {
+    "live": r"live (?:at|in|from|on)|live(?: \d{4})?$|unplugged|in concert",
+    "altered": r"sp(?:ed|eed|eeded) up|slowed|nightcore|hardstyle|phonk",
+    "remix": r"remix(?:es|ed)",
+    "instrumental": r"karaoke|instrumentals?|backing tracks?",
+    "cover": r"tributes? to|tribute album|made famous|in the style of|kidz bop|cover versions?|"
+    r"(?:lullaby|8 bit|music box) (?:versions?|renditions?)",
+}
+_ALBUM = {kind: re.compile(rf"\b(?:{words})(?!\w)") for kind, words in _ALBUMS.items()}
+
+
+def _without_names(text: str, title: str, artists: list[str]) -> str:
+    """The words of *text* without the song's own name and its artists."""
+    words = normalize_text(text)
+    song, _, version = title.rpartition(" - ")
+    named = [*_RECORDING.values(), _OTHER_VERSION]
+    if song and any(pattern.search(normalize_text(version)) for pattern in named):
+        title = song  # "Song - Sped Up": the version is not part of the name
+    own = [normalize_title_bare(title), *(normalize_text(artist) for artist in artists)]
+    for name in sorted(filter(None, own), key=len, reverse=True):
+        # A mark, so that the words around it don't become neighbours.
+        words = re.sub(rf"\b{re.escape(name)}\b", "/", words, count=1)
+    return words
+
+
+def album_kinds(album: str, title: str, artists: list[str]) -> frozenset[str]:
+    """Like :func:`recording_kinds`, for the name of the album that a song is on."""
+    words = _without_names(album, title, artists)
+    return frozenset(kind for kind, pattern in _ALBUM.items() if pattern.search(words))
 
 
 def recording_kinds(text: str, title: str, artists: list[str]) -> frozenset[str]:
@@ -201,11 +226,7 @@ def recording_kinds(text: str, title: str, artists: list[str]) -> frozenset[str]
 
     The song's own name doesn't count: "Live Forever" is not live, "Live Forever (Live)" is.
     """
-    words = normalize_text(text)
-    own = [normalize_title_bare(title), *(normalize_text(artist) for artist in artists)]
-    for name in sorted(filter(None, own), key=len, reverse=True):
-        # A mark, so that the words around it don't become neighbours.
-        words = re.sub(rf"\b{re.escape(name)}\b", "/", words, count=1)
+    words = _without_names(text, title, artists)
     kinds = {kind for kind, pattern in _RECORDING.items() if pattern.search(words)}
     if _OTHER_VERSION.search(words):
         kinds.add("version")
@@ -252,10 +273,78 @@ def expose_extras(title: str) -> str:
 def split_artist_title(title: str) -> tuple[str, str] | None:
     """Split "Artist - Title" (first " - " only); None if there is no separator."""
     text = _DASHES.sub("-", title)
-    if " - " not in text:
+    # Not the one in "Song (Live at the Forum, CA - June 1970)", unless a bracket is left open.
+    outside = re.sub(r"[\(\[][^\(\)\[\]]*[\)\]]", lambda m: "_" * len(m.group()), text)
+    at = outside.find(" - ")
+    if at < 0:
         return None
-    artist, _, rest = text.partition(" - ")
-    artist, rest = artist.strip(), rest.strip()
+    artist, rest = text[:at].strip(), text[at + 3 :].strip()
     if not artist or not rest:
         return None
     return artist, rest
+
+
+# Labels that say a song was censored, and nothing else: not "Come Clean" or "Clean Bandit".
+_CLEAN_LABEL = re.compile(
+    r"\s*[\(\[](?!\s*(?:feat|ft|with)\b)[^\)\]]*"
+    r"\b(?:clean(?! bandit)|edited|censored)\b[^\)\]]*[\)\]]"
+    r"|\s-\s(?:clean|edited|censored)(?: (?:version|edit|album|radio edit))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_labelled_clean(name: str) -> bool:
+    """Whether the name of a song or an album says that it is the censored version."""
+    return bool(_CLEAN_LABEL.search(_DASHES.sub("-", name)))
+
+
+def strip_clean_label(title: str) -> str:
+    """ "Without Me (Edited)" -> "Without Me"."""
+    return _CLEAN_LABEL.sub("", _DASHES.sub("-", title)).strip() or title
+
+
+_NAMED_VERSION_WORDS = rf"{_VERSION_WORDS}|rework|re-?edit|bootleg|vip|dub|sessions?|ver"
+_NAMED_VERSION = re.compile(
+    rf"[\(\[][^\)\]]*\b(?:{_NAMED_VERSION_WORDS})\b[^\)\]]*[\)\]]"
+    rf"|\s-\s(?:(?!\s-\s).)*\b(?:{_NAMED_VERSION_WORDS})\b.*$",
+    re.IGNORECASE,
+)
+_PLAIN_VERSION_WORDS = re.compile(
+    r"re|master|remaster(?:ed)?|radio|edit(?:ed|ion)?|single|album|version|ver|deluxe|expanded|"
+    r"live|mono|stereo|explicit|clean|bonus|track|original|mix|remix|anniversary|audio|video|"
+    r"official|lyrics?|music|the|at|in|on|from|and|a|of|uk|us|hd|4k|digital|rework|full|main|\d+"
+)
+
+
+def version_names(title: str) -> frozenset[str]:
+    """What tells a version from others of its kind: "(Molella Radio Edit)" -> {"molella"}."""
+    found = " ".join(_NAMED_VERSION.findall(strip_featuring(fold(title))))
+    words = _finish(found).split()
+    return frozenset(w for w in words if not _PLAIN_VERSION_WORDS.fullmatch(w))
+
+
+_LATIN_RUN = re.compile(r"[\u0000-\u024f\u2000-\u206f]+")
+
+
+def other_script_parts(title: str) -> list[str]:
+    """ "Hug \ud3ec\uc639" -> ["Hug", "\ud3ec\uc639"]; nothing for a title in one script."""
+    title = strip_featuring(title)
+    latin = [p.strip(" -/()[]") for p in _LATIN_RUN.findall(title)]
+    other = [p.strip(" -/()[]") for p in _LATIN_RUN.split(title)]
+    latin = [p for p in latin if re.search(r"[a-zA-Z]", p)]
+    other = [p for p in other if p]
+    if not latin or not other:
+        return []
+    return [*latin, *(q for p in latin for q in p.split(" - ")), *other, " ".join(other)]
+
+
+_WITH = re.compile(r"[\(\[]\s*with\s+([^\)\]]+)", re.IGNORECASE)
+
+
+def named_guests(title: str) -> list[str]:
+    """Like :func:`guests`, with those of "(with B)", which can also be other words."""
+    names = guests(title)
+    for found in _WITH.findall(title):
+        whole, *parts = split_artists(found.strip())
+        names += parts or [whole]
+    return names
