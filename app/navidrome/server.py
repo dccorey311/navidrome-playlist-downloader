@@ -19,7 +19,12 @@ from navidrome.config import Settings
 from navidrome.jobs import ImportRunner, ProviderFactory
 from navidrome.providers.base import Provider
 from navidrome.providers.spotify import SpotifyProvider
-from navidrome.providers.youtube import Extractor, YouTubeProvider, ytdlp_extract
+from navidrome.providers.youtube import (
+    Extractor,
+    SignedOutExtractor,
+    YouTubeProvider,
+    ytdlp_extract,
+)
 from navidrome.security import GATE, Gate, add_security_headers
 from navidrome.sessions import LoginRateLimiter, SessionStore
 from navidrome.subsonic import SubsonicClient
@@ -73,7 +78,7 @@ class Importer:
                     providers=self.providers or self._default_providers(out),
                     max_tracks=settings.max_playlist_tracks,
                     threshold=settings.match_auto_tick_threshold,
-                    extract=self.extract or self._ytdlp,
+                    extract=self.extract or SignedOutExtractor(self.cookiefile, ytdlp_extract),
                 ),
             )
             purger = asyncio.create_task(_purge_loop(self.sessions))
