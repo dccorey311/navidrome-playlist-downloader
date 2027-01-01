@@ -24,7 +24,7 @@
           <input
             class="form-control form-control-lg"
             name="url"
-            type="url"
+            type="text"
             inputmode="url"
             autocomplete="off"
             spellcheck="false"
@@ -117,12 +117,12 @@
         <div class="row g-2">
           @if (missing().length) {
             <div class="col-12 col-sm-4">
-              <button type="button" class="btn btn-secondary w-100" [disabled]="!downloadable().length || !!searching() || !!turn.other()" (click)="downloadMissing()">
-                <fa-icon [icon]="faDownload" class="me-2" />Download missing ({{ downloadable().length }})
+              <button type="button" class="btn btn-secondary w-100" [disabled]="!downloadable().length || !!searching() || !!turn.other()" (click)="findMissing()">
+                <fa-icon [icon]="faDownload" class="me-2" />Find missing ({{ downloadable().length }})
               </button>
             </div>
           }
-          @if (searches() && searched()) {
+          @if (searched()) {
             <div class="col-12 col-sm-4">
               <button type="button" class="btn btn-primary w-100" [disabled]="!picked().length || !!turn.other()" (click)="download(picked())">
                 Download selected ({{ picked().length }})
@@ -140,8 +140,8 @@
             </button>
           </div>
         </div>
-        @if (searches() && !searched() && !searching() && missing().length) {
-          <p class="sub mt-2 mb-0">Download missing first looks the songs up on YouTube. You choose what to download after that.</p>
+        @if (!searched() && !searching() && missing().length) {
+          <p class="sub mt-2 mb-0">Find missing looks the songs up on YouTube. You choose what to download after that.</p>
         }
         @if (searching(); as search) {
           <div class="d-flex flex-wrap align-items-center gap-3 mt-3" role="status">
@@ -153,7 +153,7 @@
           </div>
         } @else if (searched(); as result) {
           <p class="mt-3 mb-0">
-            On YouTube: {{ result.found }} found, {{ result.unsure }} unsure, {{ result.notFound }} not found.
+            On YouTube: {{ result.found }} found, {{ result.unsure }} unsure, {{ result.notFound }} not found@if (result.unchecked) {, {{ result.unchecked }} not checked}.
             @if (result.unsure) {
               Pick the right video for the unsure ones, or leave them unticked.
             }
@@ -162,7 +162,7 @@
         @if (downloadNote()) {
           <p class="mt-3 mb-0" role="status">{{ downloadNote() }}</p>
         }
-        @if (queuedCount()) {
+        @if (sentCount()) {
           <p class="sub mt-2 mb-0">
             Downloaded songs show up here once they have been sorted into your library: press Check again then.
             Pasting the same link later also works.
@@ -232,13 +232,14 @@
             }}</span>
             @if (row.status !== 'matched') {
               <div class="video">
-                @if (row.queued) {
-                  <span class="sub">Sent to the Download tab</span>
-                } @else if (ownVideo(row)) {
-                  <button type="button" class="btn btn-sm btn-secondary" [disabled]="!!turn.other()" [attr.aria-label]="'Download ' + row.source.title" (click)="download([row])">Download</button>
-                } @else if (searches()) {
+                @if (row.sending) {
+                  <span class="sub">Sending…</span>
+                } @else if (sent().get(row.index); as progress) {
+                  <span class="reason" [class.sub]="!progress.failed" [class.text-danger]="progress.failed">{{ progress.text }}</span>
+                }
+                @if (!isOnItsWay(row)) {
                   @if (row.video; as video) {
-                    @if (video.choices.length) {
+                    @if (hasVideo(row)) {
                       <label class="fw-semibold">
                         <input
                           type="checkbox"
@@ -249,11 +250,16 @@
                         />
                         Download
                       </label>
-                      <span class="status {{ video.status }}">{{ video.status === 'matched' ? 'found' : 'unsure' }}</span>
+                    }
+                    <span class="status {{ video.status }}">{{ videoStatus[video.status] }}</span>
+                    @if (video.reason) {
+                      <span class="sub reason">{{ video.reason }}</span>
+                    }
+                    @if (video.choices.length) {
                       <div class="choices">
-                        @for (choice of video.status === 'matched' ? video.choices.slice(0, 1) : video.choices; track choice.id; let i = $index) {
+                        @for (choice of video.choices; track choice.id; let i = $index) {
                           <div>
-                            @if (video.status === 'matched') {
+                            @if (video.choices.length === 1 && !choice.problem) {
                               <span class="sub">{{ videoLine(choice) }}</span>
                             } @else {
                               <label class="sub">
@@ -262,18 +268,25 @@
                                   class="form-check-input"
                                   [name]="'video-' + row.index"
                                   [checked]="i === row.videoChoice"
+                                  [disabled]="!!choice.problem"
                                   (change)="chooseVideo(row, i)"
                                 />
                                 {{ videoLine(choice) }}
                               </label>
                             }
                             <a class="small ms-1" [href]="choice.url" target="_blank" rel="noopener noreferrer" [attr.aria-label]="'Listen to ' + choice.title">Listen</a>
+                            @if (choice.problem && choice.problem !== video.reason) {
+                              <div class="sub">{{ choice.problem }}</div>
+                            }
                           </div>
                         }
                       </div>
-                      <button type="button" class="btn btn-sm btn-secondary" [disabled]="!!turn.other()" [attr.aria-label]="'Download ' + row.source.title + ' now'" (click)="download([row])">Download now</button>
-                    } @else {
-                      <span class="sub">Not found on YouTube</span>
+                    }
+                    @if (hasVideo(row)) {
+                      <button type="button" class="btn btn-sm btn-secondary" [disabled]="!!turn.other()" [attr.aria-label]="'Download ' + row.source.title + ' now'" (click)="download([row])">{{ hasFailed(row) ? 'Try again' : 'Download now' }}</button>
+                    }
+                    @if (video.status !== 'matched') {
+                      <button type="button" class="btn btn-sm btn-outline-secondary" [disabled]="!!searching() || !!turn.other()" [attr.aria-label]="'Search for ' + row.source.title + ' again'" (click)="findVideos([row])">Search again</button>
                     }
                   } @else {
                     <button type="button" class="btn btn-sm btn-secondary" [disabled]="!!searching() || !!turn.other()" [attr.aria-label]="'Find ' + row.source.title + ' to download'" (click)="findVideos([row])">Find to download</button>
@@ -296,7 +309,7 @@
         </div>
         <ol class="missing-list">
           @for (row of missing(); track row.index) {
-            <li>{{ missingLine(row) }}</li>
+            <li>{{ missingLine(row) }}@if (reason(row); as why) {<span class="sub"> · {{ why }}</span>}</li>
           }
         </ol>
       }

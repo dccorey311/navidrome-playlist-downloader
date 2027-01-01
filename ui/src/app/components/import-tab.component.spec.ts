@@ -1,6 +1,8 @@
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { Subject } from 'rxjs';
+import { DownloadsService } from '../services/downloads.service';
 import { ImportTurnService } from '../services/import-turn.service';
 import { ImportTabComponent } from './import-tab.component';
 
@@ -45,18 +47,42 @@ describe('ImportTabComponent', () => {
   let fixture: ComponentFixture<ImportTabComponent>;
   let root: HTMLElement;
 
+  const downloads = {
+    queue: new Map<string, object>(),
+    done: new Map<string, object>(),
+    queueChanged: new Subject<void>(),
+    doneChanged: new Subject<void>(),
+    updated: new Subject<void>(),
+  };
+
   beforeEach(async () => {
+    downloads.queue.clear();
+    downloads.done.clear();
     vi.useFakeTimers();
     vi.stubGlobal('EventSource', undefined); // follow the job by asking
     TestBed.configureTestingModule({
       imports: [ImportTabComponent],
-      providers: [provideHttpClient(), provideHttpClientTesting()],
+      providers: [
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        { provide: DownloadsService, useValue: downloads },
+      ],
     });
     http = TestBed.inject(HttpTestingController);
-    fixture = TestBed.createComponent(ImportTabComponent);
-    root = fixture.nativeElement;
-    fixture.detectChanges();
+    open(null);
   });
+
+  /** Open the page; *current* is the review that the server still has. */
+  const open = (current: { id: string } | null, page = 'import') => {
+    fixture = TestBed.createComponent(ImportTabComponent);
+    fixture.componentRef.setInput('page', page);
+    root = fixture.nativeElement;
+    http.expectOne('api/import').flush({ id: current?.id ?? null });
+    if (current) {
+      http.expectOne('api/import/job1').flush(current);
+    }
+    fixture.detectChanges();
+  };
 
   afterEach(() => {
     vi.useRealTimers();
@@ -224,7 +250,7 @@ describe('ImportTabComponent', () => {
     review();
     turnIs('bob');
     expect(text()).toContain('Your review is kept until then.');
-    for (const name of ['Create playlist', 'Check again', 'Download missing (1)']) {
+    for (const name of ['Create playlist', 'Check again', 'Find missing (1)']) {
       expect(button(name).disabled).toBe(true);
     }
     expect(rows().length).toBe(3);
@@ -326,20 +352,20 @@ describe('ImportTabComponent', () => {
     );
     press('Download CSV');
     expect(save).toHaveBeenCalled();
-    expect(blobs[0][0]).toBe('"title","artists","album"\r\n"\'=Three","Band, Guest","LP"\r\n');
+    expect(blobs[0][0]).toBe('"title","artists","album","note"\r\n"\'=Three","Band, Guest","LP",""\r\n');
   });
 
   // --- downloading what is missing ---
 
-  const YOUTUBE = { ...JOB, source: 'youtube' };
   const starting = (name: string) =>
     Array.from(root.querySelectorAll('button')).find((b) => b.textContent?.trim().startsWith(name))!;
-  const video = (id: string, score: number) => ({
+  const video = (id: string, score: number, problem = '') => ({
     id,
     title: `Video ${id}`,
     channel: 'Channel',
     duration_s: 190,
     score,
+    problem,
     url: `https://www.youtube.com/watch?v=${id}`,
   });
   const RUNNING = { id: 's', state: 'searching', total: 3, done: 1, error: null };
@@ -352,19 +378,24 @@ describe('ImportTabComponent', () => {
     ],
   };
   const RESULTS = [
-    { index: 2, status: 'matched', choices: [video('v2', 0.95), video('v2b', 0.7)] },
-    { index: 3, status: 'uncertain', choices: [video('v3', 0.7), video('v3b', 0.66)] },
-    { index: 4, status: 'missing', choices: [] },
+    { index: 2, status: 'matched', choices: [video('v2', 0.95)], reason: '' },
+    {
+      index: 3,
+      status: 'uncertain',
+      choices: [video('v3', 0.7), video('v3b', 0.66), video('v3c', 0.6, 'It has no album.')],
+      reason: 'This needs a look.',
+    },
+    { index: 4, status: 'missing', choices: [], reason: 'YouTube only has a live recording.' },
   ];
-  const finishSearch = (results: object[] = RESULTS, error: string | null = null) => {
+  const finishSearch = (results: object[] = RESULTS, error: string | null = null, more = {}) => {
     vi.advanceTimersByTime(1000);
     http.expectOne('api/import/job1/search').flush({ ...RUNNING, state: 'done', error });
-    http.expectOne('api/import/job1/search').flush({ ...RUNNING, state: 'done', error, results });
+    http.expectOne('api/import/job1/search').flush({ ...RUNNING, state: 'done', error, results, ...more });
     fixture.detectChanges();
   };
   const search = () => {
     review([], MANY);
-    starting('Download missing (3)').click();
+    starting('Find missing (3)').click();
     const request = http.expectOne('api/import/job1/search');
     expect(request.request.body).toEqual({ rows: [2, 3, 4] });
     request.flush(RUNNING);
@@ -373,36 +404,143 @@ describe('ImportTabComponent', () => {
     fixture.detectChanges();
   };
 
-  it('YouTube: one button queues exactly the missing songs, with their own videos', () => {
-    review([], YOUTUBE);
-    starting('Download missing (1)').click();
+  const list = (where: 'queue' | 'done', id: string, download: object) => {
+    downloads.queue.clear();
+    downloads.done.clear();
+    downloads[where].set(`https://www.youtube.com/watch?v=${id}`, download);
+    downloads[`${where}Changed`].next();
     fixture.detectChanges();
-    const request = http.expectOne('api/import/job1/download');
-    expect(request.request.body).toEqual({ songs: [{ index: 2, video_id: 'id-=Three' }] });
-    request.flush({ queued: 1 });
-    fixture.detectChanges();
+  };
 
-    expect(text()).toContain('1 song is being added to the Download tab.');
-    expect(text()).toContain('once they have been sorted into your library');
-    expect(text()).toContain('Pasting the same link later also works.');
-    expect(starting('Download missing (0)').disabled).toBe(true);
-    // Queued is not matched.
-    expect(rows()[2].classList).toContain('missing');
-    expect(rows()[2].querySelector('input')!.disabled).toBe(true);
+  it('looks the songs of a YouTube playlist up as well', () => {
+    review([], { ...JOB, source: 'youtube' });
+    expect(text()).toContain('You choose what to download after that.');
+    starting('Find missing (1)').click();
+    expect(http.expectOne('api/import/job1/search').request.body).toEqual({ rows: [2] });
+    http.expectNone('api/import/job1/download');
   });
 
-  it('YouTube: missing and uncertain rows have their own button, matched ones do not', () => {
-    review([], YOUTUBE);
-    const own = (i: number) => rows()[i].querySelector<HTMLButtonElement>('.video button');
-    expect(own(0)).toBeNull();
-    expect(own(2)).not.toBeNull();
-    own(1)!.click();
-    const request = http.expectOne('api/import/job1/download');
-    expect(request.request.body).toEqual({ songs: [{ index: 1, video_id: 'id-Two' }] });
-    request.flush({ error: 'No.' }, { status: 400, statusText: 'Bad Request' });
+  it('shows how far a download is, and why it failed', () => {
+    search();
+    finishSearch();
+    starting('Download selected (1)').click();
     fixture.detectChanges();
-    expect(text()).toContain('No.');
-    expect(own(1)).not.toBeNull();
+    expect(rows()[2].textContent).toContain('Sending…');
+    http.expectOne('api/import/job1/download').flush({ queued: 1 });
+    fixture.detectChanges();
+    expect(text()).toContain('1 song was added to the Download tab.');
+    expect(text()).toContain('once they have been sorted into your library');
+    expect(rows()[2].textContent).toContain('Sent to the Download tab');
+    // Sent is not matched.
+    expect(rows()[2].classList).toContain('missing');
+    expect(rows()[2].querySelector('.video button')).toBeNull();
+
+    list('queue', 'v2', { status: 'queued' });
+    expect(rows()[2].textContent).toContain('Waiting to be downloaded');
+    list('queue', 'v2', { status: 'downloading', percent: 41.6 });
+    expect(rows()[2].textContent).toContain('Downloading… 42%');
+    list('done', 'v2', { status: 'finished' });
+    expect(rows()[2].textContent).toContain('It is being sorted into your library.');
+    expect(filters().some((name) => name.startsWith('Download failed'))).toBe(false);
+
+    list('done', 'v2', { status: 'error', msg: 'Held back: The cover is not square.' });
+    press('Download failed (1)');
+    expect(rows().length).toBe(1);
+    expect(rows()[0].textContent).toContain('Held back: The cover is not square.');
+    expect(root.querySelector('.missing-list')!.textContent).toContain('The cover is not square.');
+    rows()[0].querySelector<HTMLButtonElement>('.video button')!.click();
+    expect(http.expectOne('api/import/job1/download').request.body).toEqual({
+      songs: [{ index: 2, video_id: 'v2' }],
+    });
+  });
+
+  it('can send songs again that could not be sent', () => {
+    search();
+    finishSearch();
+    starting('Download selected (1)').click();
+    http
+      .expectOne('api/import/job1/download')
+      .flush({ error: 'The disk is full.' }, { status: 507, statusText: 'Full' });
+    fixture.detectChanges();
+    expect(text()).toContain('The disk is full.');
+    expect(starting('Download selected (1)').disabled).toBe(false);
+  });
+
+  it('gives the reason for every song it did not find, and offers no bad video', () => {
+    search();
+    finishSearch([
+      ...RESULTS.slice(1),
+      {
+        index: 2,
+        status: 'uncertain',
+        choices: [video('bad', 0.9, 'It has no album.')],
+        reason: 'It has no album.',
+      },
+    ]);
+    expect(rows()[3].textContent).toContain('This needs a look.');
+    expect(rows()[4].textContent).toContain('YouTube only has a live recording.');
+    expect(root.querySelector('.missing-list')!.textContent).toContain('only has a live recording');
+
+    const radios = rows()[3].querySelectorAll<HTMLInputElement>('input[type=radio]');
+    expect(Array.from(radios).map((radio) => radio.disabled)).toEqual([false, false, true]);
+    expect(rows()[3].querySelectorAll('.choices > div')[2].textContent).toContain('no album');
+    expect(rows()[2].textContent!.split('It has no album.').length).toBe(2);
+    expect(rows()[2].querySelector('.video input[type=checkbox]')).toBeNull();
+    expect(rows()[2].querySelector('[aria-label="Download =Three now"]')).toBeNull();
+    expect(starting('Download selected (0)').disabled).toBe(true);
+  });
+
+  it('offers songs again that YouTube gave no answer for', () => {
+    search();
+    finishSearch([
+      ...RESULTS.slice(0, 2),
+      { index: 4, status: 'unchecked', choices: [], reason: 'YouTube could not be read.' },
+    ]);
+    expect(text()).toContain('1 found, 1 unsure, 0 not found, 1 not checked.');
+    expect(rows()[4].textContent).toContain('YouTube could not be read.');
+    starting('Find missing (1)').click();
+    expect(http.expectOne('api/import/job1/search').request.body).toEqual({ rows: [4] });
+  });
+
+  // --- coming back ---
+
+  it('brings a review back with what was found and sent', () => {
+    open({
+      ...MANY,
+      downloads: { 2: 'v2' },
+      search: { ...RUNNING, state: 'done', error: 'The app was restarted.', results: RESULTS },
+    } as unknown as { id: string });
+    http.expectOne('api/playlists').flush({ playlists: [] });
+    expect(text()).toContain('Back to your review of “Road trip”');
+    fixture.componentRef.setInput('page', 'review');
+    fixture.detectChanges();
+    expect(text()).toContain('The app was restarted.');
+    expect(rows()[2].textContent).toContain('Sent to the Download tab');
+    expect(rows()[4].textContent).toContain('YouTube only has a live recording.');
+  });
+
+  it('goes on following a search that is still running', () => {
+    open(
+      { ...MANY, downloads: {}, search: { ...RUNNING, results: [] } } as unknown as { id: string },
+      'review',
+    );
+    http.expectOne('api/playlists').flush({ playlists: [] });
+    vi.advanceTimersByTime(0);
+    http.expectOne('api/import/job1/search').flush(RUNNING);
+    fixture.detectChanges();
+    expect(text()).toContain('Searching YouTube… 1 / 3');
+    finishSearch();
+    expect(text()).toContain('1 found, 1 unsure, 1 not found.');
+  });
+
+  it('goes on following songs that are still being matched', () => {
+    open({ ...JOB, rows: undefined, state: 'matching', done: 1 } as unknown as { id: string });
+    expect(text()).toContain('Matching 1 / 3 tracks…');
+    vi.advanceTimersByTime(0);
+    http.expectOne('api/import/job1').flush({ ...JOB, rows: undefined });
+    http.expectOne('api/import/job1').flush(JOB);
+    http.expectOne('api/playlists').flush({ playlists: [] });
+    expect(location.hash).toBe('#/review');
   });
 
   it('Spotify: searches, ticks clear matches only, and downloads what is ticked when asked', () => {
@@ -416,9 +554,9 @@ describe('ImportTabComponent', () => {
     expect(tick(2)!.checked).toBe(true);
     expect(tick(3)!.checked).toBe(false);
     expect(tick(4)).toBeNull();
-    expect(rows()[4].textContent).toContain('Not found on YouTube');
+    expect(rows()[4].textContent).toContain('not found');
     const choices = rows()[3].querySelectorAll('.choices > div');
-    expect(choices.length).toBe(2);
+    expect(choices.length).toBe(3);
     expect(choices[1].textContent).toContain('Video v3b · Channel · 3:10');
     expect(choices[1].querySelector('a')!.href).toBe('https://www.youtube.com/watch?v=v3b');
     // It stays in the Copy and CSV list.
@@ -440,9 +578,10 @@ describe('ImportTabComponent', () => {
     search();
     press('Cancel');
     http.expectOne('api/import/job1/search/cancel').flush({ ok: true });
-    finishSearch(RESULTS.slice(0, 1));
+    finishSearch(RESULTS.slice(0, 1), null, { stopped: true });
+    expect(text()).toContain('The search was stopped after 1 of 3 songs.');
     expect(text()).toContain('1 found, 0 unsure, 0 not found.');
-    expect(starting('Download missing (2)').disabled).toBe(false);
+    expect(starting('Find missing (2)').disabled).toBe(false);
   });
 
   it('Spotify: says so when YouTube refuses, and keeps what was found', () => {

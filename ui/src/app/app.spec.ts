@@ -134,6 +134,9 @@ describe('App', () => {
     fixture.detectChanges();
 
     expect(root.querySelector('app-login')).not.toBeNull();
+    expect(root.querySelector('app-login [role=status]')?.textContent).toContain(
+      'Log in again. Your import and the downloads are still there.',
+    );
     expect(socket.disconnect).toHaveBeenCalled();
   });
 

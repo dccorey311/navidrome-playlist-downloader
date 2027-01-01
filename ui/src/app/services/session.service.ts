@@ -22,11 +22,16 @@ export class SessionService {
   /** Whether the server has answered once, so the login form doesn't flash up. */
   readonly ready = signal(false);
   readonly error = signal('');
+  /** Why somebody who was logged in sees the login page. */
+  readonly notice = signal('');
 
   /** Ask the server; emits whether there is a session. An unreachable server changes nothing. */
   check(): Observable<boolean> {
     return this.http.get<SessionReply>('api/session').pipe(
       map((reply) => {
+        if (!reply.authenticated && this.info()) {
+          this.expire();
+        }
         this.info.set(reply.authenticated ? reply : null);
         this.error.set('');
         this.ready.set(true);
@@ -44,6 +49,7 @@ export class SessionService {
     return this.http.post<SessionInfo>('api/login', { username, password }).pipe(
       tap((info) => {
         this.error.set('');
+        this.notice.set('');
         this.info.set(info);
       }),
     );
@@ -59,6 +65,11 @@ export class SessionService {
 
   end(): void {
     this.info.set(null);
+  }
+
+  expire(reason = 'Your login has ended. Please log in again.'): void {
+    this.notice.set(`${reason} Your import and the downloads are still there.`);
+    this.end();
   }
 }
 
@@ -80,7 +91,7 @@ export const sessionInterceptor: HttpInterceptorFn = (req, next) => {
   return send().pipe(
     catchError((err: unknown) => {
       if (err instanceof HttpErrorResponse && err.status === 401) {
-        session.end();
+        session.expire(err.error?.error);
       } else if (isTokenError(err)) {
         // Another tab has logged in again: this one still has the old token.
         return session.check().pipe(switchMap((ok) => (ok ? send() : throwError(() => err))));

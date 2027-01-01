@@ -42,8 +42,11 @@ export interface ImportJob extends JobProgress {
   playlist_name: string;
   source: 'spotify' | 'youtube' | '';
   warnings: string[];
-  /** Only once the state is 'done'. */
+  /** Only once the state is 'done', as what follows. */
   rows?: ImportRow[];
+  /** The video that was sent to the download queue, by the row's index. */
+  downloads?: Record<string, string>;
+  search?: VideoSearch | null;
 }
 
 export interface Video {
@@ -52,16 +55,23 @@ export interface Video {
   channel: string;
   duration_s: number | null;
   score: number;
+  /** Why it can't be downloaded, such as having no album. */
+  problem: string;
   url: string;
 }
 
 /** What YouTube has for a song: a clear match, choices to look at, or nothing. */
 export interface VideoMatch {
-  status: MatchStatus;
+  /** 'unchecked' when YouTube didn't answer. */
+  status: MatchStatus | 'unchecked';
   choices: Video[];
+  /** Why it isn't matched. */
+  reason: string;
 }
 
 export interface VideoSearch extends JobProgress {
+  /** Ended by the user before every song was looked up. */
+  stopped?: boolean;
   results: (VideoMatch & { index: number })[];
 }
 
@@ -100,7 +110,7 @@ export interface PlaylistDetail extends PlaylistSummary {
 }
 
 const part = encodeURIComponent;
-const running = (job: JobProgress) => job.state !== 'done' && job.state !== 'error';
+export const running = (job: JobProgress) => job.state !== 'done' && job.state !== 'error';
 
 /** The API behind the Import playlist and My playlists tabs. */
 @Injectable({ providedIn: 'root' })
@@ -109,6 +119,11 @@ export class NavidromeApi {
 
   startImport(url: string) {
     return this.http.post<ImportJob>('api/import', { url });
+  }
+
+  /** The review the user left off at, maybe on another device. */
+  currentImport() {
+    return this.http.get<{ id: string | null }>('api/import');
   }
 
   importJob(id: string) {

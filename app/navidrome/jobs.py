@@ -196,6 +196,7 @@ class ImportJob(Job):
         if self.state is JobState.DONE:
             data["rows"] = [r.to_public() for r in self.rows]
             data["downloads"] = {str(i): video_id for i, video_id in self.downloads.items()}
+            data["search"] = self.search_to_public() if self.search else None
         return data
 
     def search_to_public(self) -> dict[str, Any]:

@@ -22,7 +22,7 @@ import {
   faTrashAlt,
   faUser,
 } from '@fortawesome/free-solid-svg-icons';
-import { Subscription, finalize, fromEvent, last, merge, switchMap, tap } from 'rxjs';
+import { EMPTY, Observable, Subscription, finalize, fromEvent, last, merge, of, switchMap, tap } from 'rxjs';
 import { copyText, saveFile } from '../clipboard';
 import { errorMessage } from '../error-message';
 import { formatDuration } from '../pipes';
@@ -38,39 +38,60 @@ import {
   Video,
   VideoMatch,
   VideoRef,
+  VideoSearch,
+  running,
 } from '../services/navidrome-api.service';
+import { DownloadsService } from '../services/downloads.service';
 import { ImportTurnService } from '../services/import-turn.service';
 import { ToastService } from '../services/toast.service';
 
 export type ImportPage = 'import' | 'review' | 'done';
-type Filter = MatchStatus | 'all' | 'unsure' | 'open';
+type Filter = MatchStatus | 'all' | 'unsure' | 'failed' | 'open';
 
 interface ReviewRow extends ImportRow {
   choice: number;
   selected: boolean;
-  /** Sent to the download queue. Says nothing about being in the library. */
-  queued: boolean;
-  /** What a search found, which of its choices is picked, and whether to download it. */
+  /** The video that was sent to the download queue. Says nothing about being in the library. */
+  sent: string | null;
+  /** Being sent at this moment. */
+  sending: boolean;
+  /** What a search found, which of its choices is picked (-1: none), and whether to download it. */
   video: VideoMatch | null;
   videoChoice: number;
   videoTicked: boolean;
 }
 
-const asReviewRow = (row: ImportRow): ReviewRow => ({
+/** How far the download of a song is. */
+interface Sent {
+  failed: boolean;
+  text: string;
+}
+
+const withVideo = (row: ReviewRow, video: VideoMatch): ReviewRow => ({
   ...row,
-  choice: 0,
-  selected: row.status === 'matched',
-  queued: false,
-  video: null,
-  videoChoice: 0,
-  videoTicked: false,
+  video,
+  videoChoice: video.choices.findIndex((choice) => !choice.problem),
+  videoTicked: video.status === 'matched' && !row.sent,
 });
 
-/** Not certainly in the library, and not sent to the download queue either. */
-const isOpen = (row: ReviewRow) => row.status !== 'matched' && !row.queued;
+function asReviewRow(row: ImportRow, sent: string | undefined, video: VideoMatch | undefined) {
+  const fresh: ReviewRow = {
+    ...row,
+    choice: 0,
+    selected: row.status === 'matched',
+    sent: sent ?? null,
+    sending: false,
+    video: null,
+    videoChoice: -1,
+    videoTicked: false,
+  };
+  return video ? withVideo(fresh, video) : fresh;
+}
 
-/** The YouTube search found something, but somebody has to say whether it's the song. */
-const isUnsure = (row: ReviewRow) => row.video?.status === 'uncertain' && !row.queued;
+/** Whether a video is picked that can be downloaded. */
+const hasVideo = (row: ReviewRow) => !!row.video?.choices[row.videoChoice];
+
+const watchUrl = (id: string) => `https://www.youtube.com/watch?v=${id}`;
 
 const subtitle = (...parts: string[]) => parts.filter(Boolean).join(' · ');
 
@@ -92,6 +113,7 @@ export class ImportTabComponent {
   private api = inject(NavidromeApi);
   private destroyRef = inject(DestroyRef);
   private toasts = inject(ToastService);
+  private downloads = inject(DownloadsService);
   readonly turn = inject(ImportTurnService);
 
   readonly faCheckCircle = faCheckCircle;
@@ -125,23 +147,28 @@ export class ImportTabComponent {
     { id: 'uncertain', label: 'Uncertain' },
     { id: 'missing', label: 'Missing' },
     ...(this.searched() ? [{ id: 'unsure' as const, label: 'Unsure on YouTube' }] : []),
+    ...(this.counts().failed ? [{ id: 'failed' as const, label: 'Download failed' }] : []),
     { id: 'open', label: 'Not downloaded' },
   ]);
   readonly shownRows = computed(() => {
     const filter = this.filter();
     if (filter === 'all') return this.rows();
-    if (filter === 'open') return this.rows().filter(isOpen);
-    if (filter === 'unsure') return this.rows().filter(isUnsure);
+    if (filter === 'open') return this.rows().filter((row) => this.isOpen(row));
+    if (filter === 'unsure') return this.rows().filter((row) => this.isUnsure(row));
+    if (filter === 'failed') return this.rows().filter((row) => this.hasFailed(row));
     return this.rows().filter((row) => row.status === filter);
   });
   readonly missing = computed(() => this.rows().filter((row) => row.status === 'missing'));
   readonly counts = computed(() => {
     const rows = this.rows();
-    const counts = { all: rows.length, matched: 0, uncertain: 0, missing: 0, unsure: 0, open: 0 };
+    const counts = {
+      all: rows.length, matched: 0, uncertain: 0, missing: 0, unsure: 0, failed: 0, open: 0,
+    };
     rows.forEach((row) => {
       counts[row.status]++;
-      counts.open += isOpen(row) ? 1 : 0;
-      counts.unsure += isUnsure(row) ? 1 : 0;
+      counts.open += this.isOpen(row) ? 1 : 0;
+      counts.unsure += this.isUnsure(row) ? 1 : 0;
+      counts.failed += this.hasFailed(row) ? 1 : 0;
     });
     return counts;
   });
@@ -150,23 +177,39 @@ export class ImportTabComponent {
   );
   readonly copyStatus = signal('');
 
-  /** The missing songs that can still be sent to the queue, or looked up first. */
+  /** The missing songs that are still to be looked up on YouTube. */
   readonly downloadable = computed(() =>
-    this.missing().filter((row) => !row.queued && !row.video && (this.searches() || this.ownVideo(row))),
+    this.missing().filter((row) => !row.sent && (!row.video || row.video.status === 'unchecked')),
   );
-  /** Whether the songs have to be found on YouTube first. */
-  readonly searches = computed(() => this.job()?.source === 'spotify');
   readonly searching = signal<JobProgress | null>(null);
   readonly cancelling = signal(false);
   readonly searched = computed(() => {
     const found = this.rows().filter((row) => row.video);
-    const count = (status: MatchStatus) => found.filter((row) => row.video!.status === status).length;
+    const count = (status: VideoMatch['status']) => found.filter((row) => row.video!.status === status).length;
     return found.length
-      ? { found: count('matched'), unsure: count('uncertain'), notFound: count('missing') }
+      ? {
+          found: count('matched'),
+          unsure: count('uncertain'),
+          notFound: count('missing'),
+          unchecked: count('unchecked'),
+        }
       : null;
   });
-  readonly picked = computed(() => this.rows().filter((row) => row.videoTicked && !row.queued));
-  readonly queuedCount = computed(() => this.rows().filter((row) => row.queued).length);
+  readonly picked = computed(() =>
+    this.rows().filter((row) => row.videoTicked && hasVideo(row) && !this.isOnItsWay(row)),
+  );
+  /** Counts up with every change in the download lists, which aren't signals. */
+  private readonly listsChanged = signal(0);
+  /** How far the songs are that were sent to the download queue, by the row's index. */
+  readonly sent = computed(() => {
+    this.listsChanged();
+    return new Map(
+      this.rows().flatMap((row) =>
+        row.sent && row.status !== 'matched' ? [[row.index, this.progressOf(row.sent)]] : [],
+      ),
+    );
+  });
+  readonly sentCount = computed(() => this.sent().size);
   readonly checking = signal(false);
   readonly downloadNote = signal('');
   readonly downloadError = signal('');
@@ -205,6 +248,34 @@ export class ImportTabComponent {
         .pipe(takeUntilDestroyed(this.destroyRef))
         .subscribe(() => this.turn.keep()),
     );
+    merge(this.downloads.queueChanged, this.downloads.doneChanged, this.downloads.updated)
+      .pipe(takeUntilDestroyed())
+      .subscribe(() => this.listsChanged.update((count) => count + 1));
+    this.resume();
+  }
+
+  /** Bring back the review from before a new login, or from another device. */
+  private resume() {
+    this.api
+      .currentImport()
+      .pipe(
+        switchMap(({ id }) => (id ? this.api.importJob(id) : EMPTY)),
+        takeUntilDestroyed(),
+      )
+      .subscribe({
+        next: (job) => {
+          if (this.job() || this.importing()) {
+            return;
+          }
+          if (running(job)) {
+            this.follow(of(job));
+          } else if (job.state === 'done') {
+            this.show(job);
+          }
+        },
+        // Without it there is just no review to go back to.
+        error: () => undefined,
+      });
   }
 
   /** Let the next person in. The review stays, to go on with in a later turn. */
@@ -224,10 +295,13 @@ export class ImportTabComponent {
     if (!url || this.importing() || this.turn.other()) {
       return;
     }
+    this.follow(this.api.startImport(url));
+  }
+
+  private follow(started: Observable<ImportJob>) {
     this.importError.set('');
     this.importing.set(true);
-    this.matching = this.api
-      .startImport(url)
+    this.matching = started
       .pipe(
         switchMap((job) => {
           this.turn.refresh();
@@ -257,22 +331,34 @@ export class ImportTabComponent {
     this.api.importJob(id).subscribe({
       next: (job) => {
         this.url = '';
-        this.stopWork();
-        this.job.set(job);
-        this.rows.set(
-          (job.rows ?? []).map(asReviewRow),
-        );
-        this.filter.set('all');
-        this.copyStatus.set('');
-        this.name.set(job.playlist_name || 'Imported playlist');
-        this.isPublic.set(false);
-        this.onConflict.set('new');
-        this.createError.set('');
-        this.refreshOwnPlaylists();
+        this.show(job);
         location.hash = '#/review';
       },
       error: (err) => this.importError.set(errorMessage(err)),
     });
+  }
+
+  private show(job: ImportJob) {
+    this.stopWork();
+    const found = new Map(job.search?.results.map((result) => [result.index, result]));
+    this.job.set(job);
+    this.rows.set(
+      (job.rows ?? []).map((row) =>
+        asReviewRow(row, job.downloads?.[row.index], found.get(row.index)),
+      ),
+    );
+    this.filter.set('all');
+    this.copyStatus.set('');
+    this.name.set(job.playlist_name || 'Imported playlist');
+    this.isPublic.set(false);
+    this.onConflict.set('new');
+    this.createError.set('');
+    this.refreshOwnPlaylists();
+    if (job.search && running(job.search)) {
+      this.followSearch(job.id, of(job.search), null);
+    } else {
+      this.downloadError.set(job.search?.error ?? '');
+    }
   }
 
   private stopWork() {
@@ -322,22 +408,59 @@ export class ImportTabComponent {
 
   // --- downloading what is missing ---
 
-  /** The video a row of a YouTube playlist came from. */
-  ownVideo(row: ReviewRow): string | null {
-    return this.searches() ? null : row.source.source_id;
+  /** On its way to the library, so that it must not be sent again. */
+  isOnItsWay(row: ReviewRow): boolean {
+    return row.sending || (!!row.sent && !this.hasFailed(row));
+  }
+
+  hasFailed(row: ReviewRow): boolean {
+    return !row.sending && !!this.sent().get(row.index)?.failed;
+  }
+
+  /** Not certainly in the library, and not on its way there either. */
+  private isOpen(row: ReviewRow): boolean {
+    return row.status !== 'matched' && !this.isOnItsWay(row);
+  }
+
+  /** YouTube has something, but somebody has to say whether it's the song. */
+  private isUnsure(row: ReviewRow): boolean {
+    return row.video?.status === 'uncertain' && this.isOpen(row);
+  }
+
+  readonly hasVideo = hasVideo;
+  readonly videoStatus = {
+    matched: 'found',
+    uncertain: 'unsure',
+    missing: 'not found',
+    unchecked: 'not checked',
+  };
+
+  private progressOf(videoId: string): Sent {
+    const url = watchUrl(videoId);
+    const waiting = this.downloads.queue.get(url);
+    if (waiting) {
+      const percent = waiting.status === 'downloading' ? Math.round(waiting.percent ?? 0) : 0;
+      const text = waiting.status === 'queued' ? 'Waiting to be downloaded' : 'Downloading…';
+      return { failed: false, text: percent ? `Downloading… ${percent}%` : text };
+    }
+    const done = this.downloads.done.get(url);
+    if (done?.status === 'error') {
+      const reason = done.msg || done.error || 'The download stopped without giving a reason.';
+      return { failed: true, text: reason.startsWith('Held back') ? reason : `Failed: ${reason}` };
+    }
+    return {
+      failed: false,
+      text: done ? 'Downloaded. It is being sorted into your library.' : 'Sent to the Download tab',
+    };
   }
 
   videoLine(video: Video): string {
     return subtitle(video.title, video.channel, formatDuration(video.duration_s));
   }
 
-  /** YouTube: queue every missing song. Spotify: find them first, and download nothing yet. */
-  downloadMissing() {
-    if (this.searches()) {
-      this.findVideos(this.downloadable());
-    } else {
-      this.download(this.downloadable());
-    }
+  /** Look the missing songs up. Downloads nothing yet. */
+  findMissing() {
+    this.findVideos(this.downloadable());
   }
 
   findVideos(rows: ReviewRow[]) {
@@ -346,33 +469,42 @@ export class ImportTabComponent {
       return;
     }
     this.downloadError.set('');
+    this.downloadNote.set('');
     this.cancelling.set(false);
     this.searching.set({ id: '', state: 'searching', total: rows.length, done: 0, error: null });
-    const sub = this.api
-      .startSearch(
-        job.id,
-        rows.map((row) => row.index),
-      )
+    const asked = rows.map((row) => row.index);
+    this.followSearch(job.id, this.api.startSearch(job.id, asked), new Set(asked));
+  }
+
+  /** Shows a search until it ends, then what it found for the rows that were *asked* for. */
+  private followSearch(
+    jobId: string,
+    started: Observable<VideoSearch>,
+    asked: Set<number> | null,
+  ) {
+    const sub = started
       .pipe(
-        switchMap(() => this.api.followSearch(job.id)),
+        switchMap(() => this.api.followSearch(jobId)),
         tap((progress) => this.searching.set(progress)),
         last(),
-        switchMap(() => this.api.search(job.id)),
+        switchMap(() => this.api.search(jobId)),
         finalize(() => this.searching.set(null)),
       )
       .subscribe({
         next: (search) => {
-          const asked = new Set(rows.map((row) => row.index));
           const results = new Map(search.results.map((result) => [result.index, result]));
           this.rows.update((all) =>
             all.map((row) => {
               const video = results.get(row.index);
-              return video && asked.has(row.index)
-                ? { ...row, video, videoChoice: 0, videoTicked: video.status === 'matched' }
-                : row;
+              return video && (!asked || asked.has(row.index)) ? withVideo(row, video) : row;
             }),
           );
           this.downloadError.set(search.error ?? '');
+          if (search.stopped) {
+            this.downloadNote.set(
+              `The search was stopped after ${search.done} of ${search.total} songs.`,
+            );
+          }
         },
         error: (err) => this.downloadError.set(errorMessage(err)),
       });
@@ -401,24 +533,29 @@ export class ImportTabComponent {
   download(rows: ReviewRow[]) {
     const job = this.job();
     const songs: VideoRef[] = rows.flatMap((row) => {
-      const id = this.ownVideo(row) ?? row.video?.choices[row.videoChoice]?.id;
+      const id = row.video?.choices[row.videoChoice]?.id;
       return id ? [{ index: row.index, video_id: id }] : [];
     });
     if (!job || !songs.length) {
       return;
     }
-    const sent = new Set(songs.map((song) => song.index));
-    const mark = (queued: boolean) => this.change((row) => sent.has(row.index), { queued });
+    const ids = new Map(songs.map((song) => [song.index, song.video_id]));
+    const mark = (change: (row: ReviewRow) => Partial<ReviewRow>) =>
+      this.rows.update((all) =>
+        all.map((row) => (ids.has(row.index) ? { ...row, ...change(row) } : row)),
+      );
     // At once, so that a second press can't send them again.
-    mark(true);
+    mark(() => ({ sending: true }));
     this.downloadError.set('');
     this.api.download(job.id, songs).subscribe({
-      next: ({ queued }) =>
+      next: ({ queued }) => {
+        mark((row) => ({ sending: false, sent: ids.get(row.index)!, videoTicked: false }));
         this.downloadNote.set(
-          `${queued} ${queued === 1 ? 'song is' : 'songs are'} being added to the Download tab.`,
-        ),
+          `${queued} ${queued === 1 ? 'song was' : 'songs were'} added to the Download tab.`,
+        );
+      },
       error: (err) => {
-        mark(false);
+        mark(() => ({ sending: false }));
         this.downloadError.set(errorMessage(err));
       },
     });
@@ -532,6 +669,12 @@ export class ImportTabComponent {
     return `${artists.join(', ')} ${dash} ${title}${album ? ` (${album})` : ''}`;
   }
 
+  /** Why a song isn't on its way to the library. */
+  reason(row: ReviewRow): string {
+    const sent = this.sent().get(row.index);
+    return sent ? sent.text : (row.video?.reason ?? '');
+  }
+
   copyMissing() {
     copyText(
       this.missing()
@@ -545,11 +688,12 @@ export class ImportTabComponent {
 
   downloadCsv() {
     const lines = [
-      ['title', 'artists', 'album'],
-      ...this.missing().map(({ source }) => [
-        source.title,
-        source.artists.join(', '),
-        source.album,
+      ['title', 'artists', 'album', 'note'],
+      ...this.missing().map((row) => [
+        row.source.title,
+        row.source.artists.join(', '),
+        row.source.album,
+        this.reason(row),
       ]),
     ].map((cells) => cells.map((cell) => csvCell(cell ?? '')).join(','));
     saveFile('missing-tracks.csv', `${lines.join('\r\n')}\r\n`, 'text/csv;charset=utf-8');

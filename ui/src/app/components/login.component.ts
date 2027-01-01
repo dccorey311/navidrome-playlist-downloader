@@ -18,6 +18,9 @@ import { SessionService } from '../services/session.service';
         <p class="text-body-secondary">
           Log in with your own Navidrome username and password. Playlists are created in your account.
         </p>
+        @if (session.notice(); as notice) {
+          <p class="alert alert-info" role="status">{{ notice }}</p>
+        }
         <form (ngSubmit)="submit()">
           <label class="form-label w-100">
             Username
