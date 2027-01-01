@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -96,6 +97,38 @@ def ytdlp_extract(
             "This YouTube playlist couldn't be read. It may be private, deleted or region-locked."
         ) from exc
     return ydl.sanitize_info(info) if isinstance(info, dict) else {}
+
+
+class SignedOutExtractor:
+    """Reads YouTube without the uploaded cookies for as long as YouTube lets it.
+
+    Signed in, a YouTube Music search can leave out the artist's own track and show covers and
+    remixes instead, so songs are searched for signed out. Cookies are used for what can't be
+    read without them (an age limit), and for everything for a while once YouTube has refused.
+    """
+
+    REFUSED_FOR_S = 600
+
+    def __init__(
+        self, cookiefile: Callable[[], str | None], extract: Callable[..., dict[str, Any]]
+    ) -> None:
+        self._cookiefile = cookiefile
+        self._extract = extract
+        self._signed_in_until = 0.0
+
+    def __call__(self, url: str, extra: dict[str, Any]) -> dict[str, Any]:
+        cookiefile = self._cookiefile()
+        if cookiefile is None:
+            return self._extract(url, extra)
+        if time.monotonic() >= self._signed_in_until:
+            try:
+                return self._extract(url, extra)
+            except YouTubeRefused:
+                log.warning("YouTube refuses searches without cookies; using them for now")
+                self._signed_in_until = time.monotonic() + self.REFUSED_FOR_S
+            except ProviderError:
+                pass
+        return self._extract(url, extra, cookiefile=cookiefile)
 
 
 def needs_full_extraction(entry: dict[str, Any]) -> bool:

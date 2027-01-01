@@ -26,6 +26,9 @@ Navidrome playlist importer. One aiohttp server, one Angular page, one login.
   reach the library without an album. Other people's uploads are `uncertain`; live, altered
   (sped up, slowed...), cover and other versions are left out unless the playlist asks for them
   (`video_search.py`, `recording_kinds` in `normalize.py`). The library matcher doesn't use these rules.
+- Songs are searched for without the uploaded cookies (`SignedOutExtractor`): signed in, YouTube
+  Music can hide the artist's own track. Downloads and playlists do use the cookies. Test a change
+  to the search with cookies uploaded, as the server has them.
 - No new settings, database or external metadata lookups.
 - URLs go through `url_guard.py`; anything that becomes a path is untrusted.
 

@@ -3,21 +3,28 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import yt_dlp
+from aiohttp import web
 
+from navidrome import api, server
 from navidrome.providers.base import ProviderError
 from navidrome.providers.spotify import SpotifyProvider
 from navidrome.providers.spotify_parse import parse_embed_page, parse_song_count
 from navidrome.providers.youtube import (
+    SignedOutExtractor,
     YouTubeProvider,
+    YouTubeRefused,
     entry_to_track,
     needs_full_extraction,
     ytdlp_extract,
 )
+from navidrome.sessions import SessionStore
 from navidrome.urls import PlaylistRef, Source
+from tests.test_navidrome_api import make_settings
 
 SP_ID = "37i9dQZF1DXcBWIGoYBM5M"
 
@@ -215,6 +222,69 @@ async def test_youtube_provider_empty() -> None:
         await YouTubeProvider(lambda u, o: {"entries": []}).fetch(
             PlaylistRef(Source.YOUTUBE, "PLx"), 500
         )
+
+
+class Reader:
+    """Stands in for ytdlp_extract; notes which requests came with cookies."""
+
+    def __init__(self, signed_out: Exception | None = None) -> None:
+        self.signed_out = signed_out
+        self.cookies: list[str | None] = []
+
+    def __call__(self, url: str, extra: dict, *, cookiefile: str | None = None) -> dict:
+        self.cookies.append(cookiefile)
+        if self.signed_out and cookiefile is None:
+            raise self.signed_out
+        return {"id": "x"}
+
+
+def test_songs_are_searched_for_without_the_uploaded_cookies() -> None:
+    read = Reader()
+    assert SignedOutExtractor(lambda: "cookies.txt", read)("url", {}) == {"id": "x"}
+    assert read.cookies == [None]
+
+
+def test_cookies_are_used_for_what_cannot_be_read_without_them() -> None:
+    read = Reader(ProviderError("age limit"))
+    search = SignedOutExtractor(lambda: "cookies.txt", read)
+    search("url", {})
+    search("url", {})
+    assert read.cookies == [None, "cookies.txt"] * 2
+
+
+def test_a_refusal_is_not_answered_with_more_requests_without_cookies() -> None:
+    read = Reader(YouTubeRefused("no"))
+    search = SignedOutExtractor(lambda: "cookies.txt", read)
+    search("url", {})
+    search("url", {})
+    assert read.cookies == [None, "cookies.txt", "cookies.txt"]
+
+
+def test_a_refusal_without_cookies_to_fall_back_on_is_reported() -> None:
+    read = Reader(YouTubeRefused("no"))
+    with pytest.raises(YouTubeRefused):
+        SignedOutExtractor(lambda: None, read)("url", {})
+    assert read.cookies == [None]
+
+
+async def test_the_importer_searches_signed_out_and_reads_playlists_signed_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read = Reader()
+    monkeypatch.setattr(server, "ytdlp_extract", read)
+    importer = server.Importer(
+        settings=make_settings(),
+        sessions=SessionStore(60),
+        queue=AsyncMock(),
+        cookiefile=lambda: "cookies.txt",
+    )
+    app = web.Application()
+    running = importer.run(app)
+    await anext(running)
+    app[api.SERVICES].runner.extract("url", {})
+    importer._ytdlp("url", {})
+    await running.aclose()
+    assert read.cookies == [None, "cookies.txt"]
 
 
 def test_youtube_is_read_with_the_uploaded_cookies_and_never_writes_them(
