@@ -197,6 +197,44 @@ async def test_another_guest_in_two_scripts_is_another_recording():
     assert match.status is not MATCHED
 
 
+@pytest.mark.parametrize(
+    ("wanted", "artist", "title", "credited"),
+    [
+        ("تباعاً تباعاً", "Sherine", "Tebaa'n Tebaa'n", "Sherine"),
+        ("قصة حب - نسخة شرقي", "Ramy Ayach", "Qesset Hob-Oriental Version", "Ramy Ayach"),
+        ("Yes! 東京", "EBiDAN (恵比寿学園男子部)", "Yes! 東京 - Yes! Tokyo", "EBiDAN Ebisu Gakuen Boys Club"),
+    ],
+)
+async def test_a_name_in_another_script_is_offered_but_never_ticked(wanted, artist, title, credited):
+    """Real ones. Nobody can tell from the letters alone, so a person has to."""
+    track = want(wanted, artist)
+    match = await find(track, song("x", title, credited, album="Album", s=201))
+    assert match.status is UNCERTAIN and [v.id for v in match.choices] == ["x"]
+    assert "another script" in match.reason and not match.choices[0].problem
+    # It can then be downloaded.
+    assert fits(track, song("x", title, credited, album="Album", s=201))
+
+
+@pytest.mark.parametrize(
+    ("title", "artist", "s", "album"),
+    [
+        ("Mabtefrahsh", "Sherine", 215, "Album"),
+        ("Tebaa'n Tebaa'n", "Ana", 200, "Album"),
+        ("Tebaa'n Tebaa'n (Live)", "Sherine", 200, "Album"),
+        ("Tebaa'n Tebaa'n", "Sherine", 200, "Karaoke Hits"),
+    ],
+)
+async def test_a_name_in_another_script_needs_the_artist_and_the_length(title, artist, s, album):
+    match = await find(want("تباعاً تباعاً", "Sherine"), song("x", title, artist, album=album, s=s))
+    assert match.status is MISSING
+
+
+async def test_a_name_in_another_script_must_be_the_first_result():
+    """RADWIMPS' "O&O" is as long as the song, and only one of many others by them."""
+    others = [song("a", "Dada", "RADWIMPS", album="A", s=150), song("x", "O&O", "RADWIMPS", album="B")]
+    assert (await find(want("夕星-ゆうづつ-", "RADWIMPS"), *others)).status is MISSING
+
+
 @pytest.mark.parametrize("album", ["Karaoke Hits", "A Tribute to Ana", "Sped Up Hits", "The Remixes"])
 async def test_an_album_of_other_versions_is_not_the_song(album):
     match = await find(want("Song", "Ana"), song("x", "Song", "Ana", album=album))

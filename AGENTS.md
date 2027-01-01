@@ -32,7 +32,8 @@ Navidrome playlist importer. One aiohttp server, one Angular page, one login.
   and at the song's length. A video without an album can't be picked. Live, altered (sped up,
   slowed...), cover and other versions are left out unless the playlist asks for them, and clean
   versions always, also when the playlist has the clean one (`video_search.py`, `recording_kinds`
-  in `normalize.py`). Every song that isn't found has a reason. The library matcher doesn't use
+  in `normalize.py`). A name that YouTube has in another script can't
+  be compared, so it is offered but never ticked. Every song that isn't found has a reason. The library matcher doesn't use
   these rules.
 - Nothing may get lost silently: imports, searches and the queue are written to disk before the
   page is told (`imports.py`, `PersistentQueue`). When YouTube refuses, searching and downloading

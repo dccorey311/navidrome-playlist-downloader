@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import unicodedata
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import Any
@@ -94,6 +95,7 @@ NO_ALBUM = "It has no album, so it would show up as [Unknown Album] and without 
 NO_COVER = "It only has a widescreen picture, which is no proper cover."
 MAYBE_CLEAN = "YouTube doesn't say whether this is the explicit or the clean version."
 UNSURE = "The name, artist or length isn't quite the same, so this needs a look."
+TRANSLATED = "YouTube has its name in another script, so check that it is the same song."
 UNREAD = "YouTube couldn't be read, so nobody knows whether it has this song. Search again."
 
 
@@ -238,6 +240,24 @@ def _same_in_another_script(track: SourceTrack, title: str) -> bool:
     return bool(wanted & (found - {""}))
 
 
+def _scripts(text: str) -> set[bool]:
+    """Whether it has Latin letters (True), others (False) or both."""
+    return {"LATIN" in unicodedata.name(c, "") for c in strip_featuring(text) if c.isalpha()}
+
+
+def _translated_title(track: SourceTrack, title: str) -> bool:
+    """Whether the two titles have no script in common, so that they can't be compared."""
+    wanted, found = _scripts(track.title), _scripts(title)
+    return bool(wanted and found) and not wanted & found
+
+
+def _translated_artist(track: SourceTrack, song: Song) -> bool:
+    """ "EBiDAN (\u6075\u6bd4\u5bff...)" can be "EBiDAN Ebisu Gakuen Boys Club"."""
+    found = [f"{normalize_text(name)} " for name in song.artists]
+    parts = {normalize_text(part) for name in track.artists for part in other_script_parts(name)}
+    return any(name.startswith(f"{part} ") for name in found for part in parts - {""})
+
+
 def _guests_present(track: SourceTrack, entry: dict[str, Any]) -> bool:
     """The song with its guest and the one without are two recordings."""
     credits = [str(a) for a in entry.get("artists") or []]
@@ -301,11 +321,19 @@ def _judge(
     if same:
         song = replace(song, title=track.title)
 
-    if title_similarity(track.title, song.title) < MIN_LIKELY_TITLE:
-        return Why.NOTHING
+    length = duration_similarity(track.duration_ms, song.duration_s)
     artist = artist_similarity(track.artists, song)
+    translated = False
+    if title_similarity(track.title, song.title) < MIN_LIKELY_TITLE:
+        # Another song by the artist can be as long, but isn't what YouTube finds first.
+        likely = not entry.get("rank") and length == 1 and (artist or 0) >= MIN_ARTIST
+        if not (likely and _translated_title(track, listed)):
+            return Why.NOTHING
+        translated, song = True, replace(song, title=track.title)
     if artist is not None and artist < MIN_LIKELY_ARTIST:
-        return Why.ARTIST
+        if length != 1 or not _translated_artist(track, song):
+            return Why.ARTIST
+        translated, song = True, replace(song, artists=tuple(track.artists))
 
     wanted = _kinds(track, track.title)
     kinds = _kinds(track, title, listed, None if same else entry.get("track"), song.artist)
@@ -314,9 +342,10 @@ def _judge(
     of_album = album_kinds(album, track.title, track.artists)
     # A version that the playlist names is often on an album of remixes.
     kinds |= of_album & {"cover", "instrumental"} if wanted else of_album
+    if translated:
+        kinds -= {"version"}  # the playlist may say so too, in its own script
     if kinds - allowed_kinds(wanted):
         return Why.VERSION
-    length = duration_similarity(track.duration_ms, song.duration_s)
     score = score_candidate(track, song)
     if length == 0:
         return Why.LENGTH
@@ -327,7 +356,8 @@ def _judge(
 
     uploader = _uploader(track, entry, artist or 0)
     exact = (
-        (length is None or length == 1)
+        not translated
+        and (length is None or length == 1)
         and wanted <= kinds
         and (same or _same_name(track, entry))
         and any(same_version(track, name, album) for name in (title, listed))
@@ -346,6 +376,8 @@ def _judge(
     doubt = ""
     if problem:
         doubt = problem
+    elif translated:
+        doubt = TRANSLATED
     elif not recording:
         doubt = UNSURE
     elif must_be_explicit and entry.get("explicit") is not True:
@@ -430,7 +462,8 @@ async def find_videos(
 
     async def search(url: str) -> list[dict[str, Any]]:
         found = (await get(url, SEARCH_OPTIONS)).get("entries") or []
-        return [e for e in found if isinstance(e, dict) and e.get("id")]
+        found = [e for e in found if isinstance(e, dict) and e.get("id")]
+        return [{**entry, "rank": rank} for rank, entry in enumerate(found)]
 
     def judge(entries: list[dict[str, Any]]) -> list[_Upload]:
         good = []
@@ -449,8 +482,8 @@ async def find_videos(
         for video_id, entry in list(new.items())[:LOOKUPS]:
             video = await get(watch_url(video_id), VIDEO_OPTIONS)
             if video:
-                known = {"listed_title": entry.get("title"), "explicit": entry.get("explicit")}
-                looked_up[video_id] = {**video, **known}
+                known = {key: entry.get(key) for key in ("explicit", "rank")}
+                looked_up[video_id] = {**video, **known, "listed_title": entry.get("title")}
             uploads = judge(list(looked_up.values()))
             if uploads and not uploads[0].doubt:
                 return VideoMatch(MatchStatus.MATCHED, (_video(uploads[0]),))
