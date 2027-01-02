@@ -76,6 +76,10 @@ export class CompletedSectionComponent {
   hasFailedDone = false;
   expandedErrors = new Set<string>();
   cachedSortedDone: [string, Download][] = [];
+  // While a progress bar above it moves, the browser paints this table again for every
+  // frame: 2,000 rows took a laptop 90 ms each.
+  static readonly ROWS_AT_ONCE = 200;
+  rowLimit = CompletedSectionComponent.ROWS_AT_ONCE;
   // The done ids in rendered order, so a shift-click range follows the sort
   // the user is looking at rather than the map's insertion order.
   cachedSortedDoneIds: string[] = [];
@@ -427,6 +431,14 @@ export class CompletedSectionComponent {
     // Extract just the filename from the path
     const parts = filepath.split('/');
     return parts[parts.length - 1];
+  }
+
+  get shownDone(): [string, Download][] {
+    return this.cachedSortedDone.slice(0, this.rowLimit);
+  }
+
+  showMore() {
+    this.rowLimit += CompletedSectionComponent.ROWS_AT_ONCE;
   }
 
   toggleSortOrder() {

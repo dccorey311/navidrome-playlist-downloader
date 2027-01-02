@@ -31,7 +31,7 @@
         </tr>
       </thead>
       <tbody>
-        @for (entry of cachedSortedDone; track entry[0]) {
+        @for (entry of shownDone; track entry[0]) {
           <tr [class.disabled]='entry[1].deleting'>
             <td>
               <app-item-checkbox [id]="entry[0]" [master]="doneMasterCheckboxRef" [checkable]="entry[1]" />
@@ -163,5 +163,8 @@
     }
       </tbody>
     </table>
+    @if (cachedSortedDone.length > rowLimit) {
+      <button type="button" class="btn btn-link w-100 mb-3" (click)="showMore()">Show more ({{ cachedSortedDone.length - rowLimit }} hidden)</button>
+    }
   </div>
 }
