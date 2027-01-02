@@ -27,23 +27,23 @@ class ImportTurn:
     def __init__(self, imports: ImportStore, clock: Callable[[], float] = time.monotonic) -> None:
         self._imports = imports
         self._clock = clock
-        self._session: Session | None = None
+        # The holder's logins that used it, on all of their devices. The last one to do so is last.
+        self._sessions: list[Session] = []
         self._last_used = 0.0
 
     def holder(self) -> Session | None:
-        session = self._session
-        if session is None:
+        self._sessions = [session for session in self._sessions if not session.closed]
+        if not self._sessions:
             return None
-        user = session.creds.username
+        user = self._sessions[-1].creds.username
         # Nobody may have asked while a long search was running.
         self._last_used = max(self._last_used, self._imports.last_change(user))
-        if session.closed:
-            self._session = None
-        elif self._imports.busy(user):
+        if self._imports.busy(user):
             self._last_used = self._clock()
         elif self._clock() - self._last_used > IDLE_S:
-            self._session = None
-        return self._session
+            self._sessions = []
+            return None
+        return self._sessions[-1]
 
     def take(self, session: Session) -> None:
         """Start or continue the session user's turn; refused during somebody else's."""
@@ -54,7 +54,8 @@ class ImportTurn:
                 f"{holder.creds.username} is using the importer right now. "
                 "You can go on when they finish.",
             )
-        self._session = session
+        others = [used for used in self._sessions if used is not session]
+        self._sessions = [*others, session]
         self._last_used = self._clock()
 
     def touch(self, session: Session) -> None:
@@ -67,7 +68,7 @@ class ImportTurn:
         holder = self.holder()
         if holder is not None and _same_person(holder, session):
             self._imports.cancel(session.creds.username)  # on all of their devices
-            self._session = None
+            self._sessions = []
 
     def to_public(self, session: Session) -> dict[str, Any]:
         holder = self.holder()

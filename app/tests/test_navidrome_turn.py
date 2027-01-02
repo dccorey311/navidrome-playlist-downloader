@@ -119,6 +119,20 @@ def test_it_ends_with_the_login_but_not_on_another_device(turn, sessions):
     assert turn.to_public(sessions.create(creds("bob"))) == FREE
 
 
+def test_logging_out_on_the_device_used_last_leaves_it_to_the_other(turn, sessions):
+    pc, phone = sessions.create(creds("alice")), sessions.create(creds("alice"))
+    bob = sessions.create(creds("bob"))
+    turn.take(pc)
+    turn.take(phone)
+    sessions.destroy(phone.id)
+    assert turn.to_public(pc)["mine"]
+    with pytest.raises(ApiError, match="alice is using the importer"):
+        turn.take(bob)
+    sessions.destroy(pc.id)
+    turn.take(bob)
+    assert turn.to_public(bob)["mine"]
+
+
 # --- over HTTP --------------------------------------------------------------------------
 
 
