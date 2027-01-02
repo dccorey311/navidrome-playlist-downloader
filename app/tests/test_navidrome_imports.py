@@ -364,3 +364,15 @@ async def test_a_save_cut_off_by_a_stop_does_not_undo_the_last_one(tmp_path):
     await last
     await asyncio.sleep(0.1)
     assert ImportStore(state).latest("alice").downloads == {0: "v0"}
+
+
+async def test_half_an_emoji_in_a_title_stops_no_saving(tmp_path):
+    state = str(tmp_path / "imports")
+    store = ImportStore(state)
+    missing = MatchResult(MatchStatus.MISSING, ())
+    for name, title in (("alice", "Song \ud83d"), ("bob", "S\u00f6ng \U0001f600")):
+        store.add(name, ImportJob(state=JobState.DONE, rows=[Row(0, *songs(title), missing)]))
+    await store.save()
+    again = ImportStore(state)
+    assert again.latest("alice").rows[0].source.title == "Song \ud83d"
+    assert again.latest("bob").rows[0].source.title == "S\u00f6ng \U0001f600"

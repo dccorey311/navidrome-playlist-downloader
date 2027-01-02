@@ -187,7 +187,9 @@ class AtomicJsonStore:
 
     @staticmethod
     def _serialize(payload: dict[str, Any]) -> str:
-        return json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+        # ASCII only: half of an emoji, as in a title cut off by a site, can't be written as
+        # UTF-8, and then nothing in the file would be saved any more.
+        return json.dumps(payload, separators=(",", ":")) + "\n"
 
     def _warn_direct_write_fallback(self, exc: OSError) -> None:
         if self._direct_write_fallback_warned:
