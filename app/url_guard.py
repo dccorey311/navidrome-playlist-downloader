@@ -438,7 +438,10 @@ def validate_url(url: str, allow_private: bool = False, proxies: dict | None = N
         # Not an absolute URL: bare video IDs, ytsearch: prefixes, etc.
         return None
 
-    parts = urlsplit(candidate)
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:  # a stray bracket, or a letter that stands for a slash
+        return 'Invalid URL'
     scheme = parts.scheme.lower()
     if scheme not in _ALLOWED_SCHEMES:
         return f'URL scheme "{parts.scheme}" is not allowed (only http and https)'

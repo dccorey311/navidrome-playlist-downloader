@@ -39,6 +39,10 @@ class NonUrlInputTests(unittest.TestCase):
     def test_non_string_rejected(self):
         self.assertIsNotNone(validate_url(None))
 
+    def test_urls_that_cannot_be_parsed_are_rejected(self):
+        for url in ("https://[www.youtube.com/watch?v=x", "https://youtube.com]/", "https://youtube.com\u2100/"):
+            self.assertEqual(validate_url(url), "Invalid URL")
+
 
 class SchemeTests(unittest.TestCase):
     def test_file_scheme_blocked(self):
