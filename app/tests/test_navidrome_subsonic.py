@@ -141,3 +141,20 @@ async def test_non_json_response() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         with pytest.raises(NavidromeUnavailable):
             await SubsonicClient("http://nd", http, backoff_s=0).ping(creds())
+
+
+@pytest.mark.parametrize("status", [502, 504])
+async def test_a_write_that_a_gateway_lost_sight_of_is_not_repeated(nav, status) -> None:
+    for title in ("One", "Two", "Three"):
+        nav.add_song(title, "Band")
+    playlist = nav.add_playlist("alice", "Mix", ["s1", "s2", "s3"])
+
+    def gateway(request: httpx.Request) -> httpx.Response:
+        nav.handle(request)
+        return httpx.Response(status, text="Bad gateway")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as http:
+        client = SubsonicClient("http://navidrome:4533", http, backoff_s=0)
+        with pytest.raises(NavidromeUnavailable):
+            await client.update_playlist(creds(), playlist, remove_indexes=[0])
+    assert nav.playlists[playlist]["songs"] == ["s2", "s3"]

@@ -150,6 +150,9 @@ class SubsonicClient:
                 continue
             if resp.status_code in RETRY_STATUSES:
                 last_exc = NavidromeUnavailable(f"HTTP {resp.status_code}")
+                # A gateway in between says 502 or 504 also when Navidrome did get the write.
+                if post and resp.status_code != 503:
+                    break
                 continue
             return _parse(resp, endpoint)
         raise NavidromeUnavailable("Navidrome is unreachable") from last_exc
