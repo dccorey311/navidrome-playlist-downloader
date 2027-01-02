@@ -132,10 +132,18 @@ async def test_a_process_that_ignores_being_stopped_cannot_keep_the_server_from_
     downloads = [queue.queue.get(url) for url in URLS[:2]]
     while any(download.info.status != "postprocessing" for download in downloads):
         await asyncio.sleep(0.02)
-    processes = [download.proc for download in downloads]
+    pids = {download.proc.pid for download in downloads}
+
+    def running():
+        return pids & {process.pid for process in multiprocessing.active_children()}
+
+    assert running() == pids
     with patch.object(download_process, "_STALL_SECONDS", 600), patch.object(ytdl, "_STOP_GRACE_SECONDS", 0.3, create=True):
         queue.close()
     # Python waits for these before it exits.
-    for process in processes:
-        process.join(2)
-        assert not process.is_alive()
+    # The queue's own thread can be collecting one right now. It counts as alive until that is done.
+    # No await: the server's event loop has ended by now, and would clean up by itself.
+    gone_by = time.monotonic() + 5
+    while running() and time.monotonic() < gone_by:
+        time.sleep(0.02)
+    assert not running()
