@@ -1435,20 +1435,6 @@ async def test_post_download_cleanup_clears_filename_on_error(dq_env):
 
 
 @pytest.mark.asyncio
-async def test_post_download_cleanup_keeps_captured_subtitles_on_error(dq_env):
-    notifier = AsyncMock()
-    dq = DownloadQueue(dq_env, notifier)
-    download = _make_download(dq_env, download_type="captions", status="downloading", filename="en.srt")
-    download.info.subtitle_files = [{"filename": "en.srt", "size": 42}]
-    await dq.queue.put(download)
-
-    await dq._post_download_cleanup(download)
-
-    assert download.info.status == "error"
-    assert download.info.filename == "en.srt"
-
-
-@pytest.mark.asyncio
 async def test_clear_skips_deletion_outside_download_directory(dq_env):
     notifier = AsyncMock()
     dq_env.DELETE_FILE_ON_TRASHCAN = 'true'

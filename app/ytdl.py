@@ -518,64 +518,6 @@ def _sanitize_entry(obj, _depth=0):
         return None
 
 
-def _convert_srt_to_txt_file(subtitle_path: str):
-    """Convert an SRT subtitle file into plain text by stripping cue numbers/timestamps."""
-    txt_path = os.path.splitext(subtitle_path)[0] + ".txt"
-    try:
-        with open(subtitle_path, "r", encoding="utf-8", errors="replace") as infile:
-            content = infile.read()
-
-        # Normalize newlines so cue splitting is consistent across platforms.
-        content = content.replace("\r\n", "\n").replace("\r", "\n")
-        cues = []
-        # The caption format may resolve to a VTT file even when srt/txt was
-        # requested (yt-dlp falls back when the extractor doesn't offer the
-        # requested ext). VTT header metadata (WEBVTT/NOTE/STYLE and
-        # "Kind:"/"Language:" fields) only ever appears BEFORE the first timed
-        # cue, so only strip it while still in that header region — otherwise a
-        # real caption line like "Kind: regards" would be dropped as metadata.
-        seen_cue = False
-        for block in re.split(r"\n{2,}", content):
-            lines = [line.strip() for line in block.split("\n") if line.strip()]
-            if not lines:
-                continue
-            has_timing = any("-->" in line for line in lines)
-            if not seen_cue and not has_timing:
-                # Still in the header region: drop metadata-only blocks
-                # (WEBVTT/NOTE/STYLE, or blocks made entirely of "Key: value"
-                # header fields such as a standalone "Kind:/Language:" block).
-                if re.match(r"^(WEBVTT|NOTE|STYLE)\b", lines[0]) or all(
-                    re.match(r"^[A-Za-z][\w-]*:\s", line) for line in lines
-                ):
-                    continue
-            if has_timing:
-                seen_cue = True
-            timing_index = next((i for i, line in enumerate(lines) if "-->" in line), None)
-            if timing_index is not None:
-                lines = lines[timing_index + 1:]
-            elif re.fullmatch(r"\d+", lines[0]):
-                # A cue number cut off from its timing line by a blank line.
-                lines = lines[1:]
-
-            text_lines = []
-            for line in lines:
-                if "-->" in line:
-                    continue
-                clean_line = re.sub(r"<[^>]+>", "", line).strip()
-                if clean_line:
-                    text_lines.append(clean_line)
-            if text_lines:
-                cues.append(" ".join(text_lines))
-
-        with open(txt_path, "w", encoding="utf-8") as outfile:
-            if cues:
-                outfile.write("\n".join(cues))
-                outfile.write("\n")
-        return txt_path
-    except OSError as exc:
-        log.warning(f"Failed to convert subtitle file {subtitle_path} to txt: {exc}")
-        return None
-
 class DownloadQueueNotifier:
     async def added(self, dl):
         raise NotImplementedError
@@ -1029,32 +971,6 @@ class Download:
                 if d['info_dict'].get('duration') is not None:
                     finished['duration'] = d['info_dict']['duration']
                 self.status_queue.put(finished)
-                # For captions-only downloads, yt-dlp may still report a media-like
-                # filepath in MoveFiles. Capture subtitle outputs explicitly so the
-                # UI can link to real caption files.
-                if getattr(self.info, 'download_type', '') == 'captions':
-                    requested_subtitles = d.get('info_dict', {}).get('requested_subtitles', {}) or {}
-                    for subtitle in requested_subtitles.values():
-                        if isinstance(subtitle, dict) and subtitle.get('filepath'):
-                            # filepath is where yt-dlp wrote the file, in the
-                            # temp location; MoveFiles has just moved it into
-                            # __finaldir under the same name, as for the media.
-                            subtitle_path = subtitle['filepath']
-                            if '__finaldir' in d['info_dict']:
-                                subtitle_path = os.path.join(
-                                    d['info_dict']['__finaldir'], os.path.basename(subtitle_path))
-                            self.status_queue.put({'subtitle_file': subtitle_path})
-
-            # Capture all chapter files when SplitChapters finishes
-            elif d.get('postprocessor') == 'SplitChapters' and d.get('status') == 'finished':
-                chapters = d.get('info_dict', {}).get('chapters', [])
-                if chapters:
-                    for chapter in chapters:
-                        if isinstance(chapter, dict) and 'filepath' in chapter:
-                            log.info(f"Captured chapter file: {chapter['filepath']}")
-                            self.status_queue.put({'chapter_file': chapter['filepath']})
-                else:
-                    log.warning("SplitChapters finished but no chapter files found in info_dict")
 
             elif d.get('status') == 'started' and not postprocessing_done:
                 self.status_queue.put({'status': 'postprocessing'})
@@ -1359,13 +1275,6 @@ class Download:
             if 'filename' in status:
                 fileName = status.get('filename')
                 rel_name = os.path.relpath(fileName, self.download_dir)
-                # For captions mode, ignore media-like placeholders and let subtitle_file
-                # statuses define the final file shown in the UI.
-                if getattr(self.info, 'download_type', '') == 'captions':
-                    requested_subtitle_format = str(getattr(self.info, 'format', '')).lower()
-                    allowed_caption_exts = ('.txt',) if requested_subtitle_format == 'txt' else ('.vtt', '.srt', '.sbv', '.scc', '.ttml', '.dfxp')
-                    if not rel_name.lower().endswith(allowed_caption_exts):
-                        continue
                 self.info.filename = rel_name
                 # Stat only on a terminal status. yt-dlp documents 'filename' as
                 # always present in a progress hook, but until the download
@@ -1378,59 +1287,8 @@ class Download:
                 # completion: the Downloading table has no size column.
                 if status.get('status') == 'finished':
                     self.info.size = os.path.getsize(fileName) if os.path.exists(fileName) else None
-                if getattr(self.info, 'download_type', '') == 'thumbnail':
-                    # The thumbnail convertor always emits a .jpg, but yt-dlp may
-                    # report the pre-conversion media/thumbnail extension
-                    # (.webm/.mp4/.png/.webp/...). Normalise to .jpg regardless.
-                    self.info.filename = os.path.splitext(self.info.filename)[0] + '.jpg'
 
-            # Handle chapter files
             log.debug(f"Update status for {self.info.title}: {status}")
-            if 'chapter_file' in status:
-                chapter_file = status.get('chapter_file')
-                if not hasattr(self.info, 'chapter_files'):
-                    self.info.chapter_files = []
-                rel_path = os.path.relpath(chapter_file, self.download_dir)
-                file_size = os.path.getsize(chapter_file) if os.path.exists(chapter_file) else None
-                #Postprocessor hook called multiple times with chapters. Only insert if not already present.
-                existing = next((cf for cf in self.info.chapter_files if cf['filename'] == rel_path), None)
-                if not existing:
-                    self.info.chapter_files.append({'filename': rel_path, 'size': file_size})
-                # Skip the rest of status processing for chapter files
-                continue
-
-            if 'subtitle_file' in status:
-                subtitle_file = status.get('subtitle_file')
-                if not subtitle_file:
-                    continue
-                subtitle_output_file = subtitle_file
-
-                # txt mode is derived from SRT by stripping cue metadata.
-                if getattr(self.info, 'download_type', '') == 'captions' and str(getattr(self.info, 'format', '')).lower() == 'txt':
-                    converted_txt = _convert_srt_to_txt_file(subtitle_file)
-                    if converted_txt:
-                        subtitle_output_file = converted_txt
-                        if converted_txt != subtitle_file:
-                            try:
-                                os.remove(subtitle_file)
-                            except OSError as exc:
-                                log.debug(f"Could not remove temporary SRT file {subtitle_file}: {exc}")
-
-                rel_path = os.path.relpath(subtitle_output_file, self.download_dir)
-                file_size = os.path.getsize(subtitle_output_file) if os.path.exists(subtitle_output_file) else None
-                existing = next((sf for sf in self.info.subtitle_files if sf['filename'] == rel_path), None)
-                if not existing:
-                    self.info.subtitle_files.append({'filename': rel_path, 'size': file_size})
-                # Prefer first subtitle file as the primary result link in captions mode.
-                # It replaces any filename the progress hook set: that one is the
-                # path before MoveFiles, in the temp location when that differs.
-                if getattr(self.info, 'download_type', '') == 'captions' and (
-                    self.info.subtitle_files[0]['filename'] == rel_path or
-                    str(getattr(self.info, 'format', '')).lower() == 'txt'
-                ):
-                    self.info.filename = rel_path
-                    self.info.size = file_size
-                continue
 
             # yt-dlp's postprocessor metaclass wraps run() once per class in the
             # MRO, so a postprocessor whose subclass overrides run reports
@@ -1626,7 +1484,6 @@ class DownloadQueue:
         self.queue = PersistentQueue("queue", self.config.STATE_DIR + '/queue')
         self.done = PersistentQueue("completed", self.config.STATE_DIR + '/completed')
         self.pending = PersistentQueue("pending", self.config.STATE_DIR + '/pending')
-        self.active_downloads = set()
         self.semaphore = asyncio.Semaphore(self.config.MAX_CONCURRENT_DOWNLOADS)
         # Each active download parks two threads for its whole duration
         # (proc.join + status_queue.get). A dedicated pool keeps those from
@@ -1915,12 +1772,8 @@ class DownloadQueue:
             # relative path before the error occurred; clear it so the UI
             # doesn't render a broken link (or, worse, so a later trashcan
             # delete doesn't act on a path outside the download directory).
-            # Captions downloads may still have captured valid subtitle
-            # files even when the overall status is 'error' — keep those.
-            has_captured_subtitles = bool(getattr(download.info, 'subtitle_files', None))
-            if not (download.info.download_type == 'captions' and has_captured_subtitles):
-                download.info.filename = None
-                download.info.size = None
+            download.info.filename = None
+            download.info.size = None
         download.close()
         # As of now: canceling a song that is already being listed changes nothing.
         canceled = download.canceled

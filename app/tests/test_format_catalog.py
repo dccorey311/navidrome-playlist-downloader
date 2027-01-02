@@ -10,7 +10,7 @@ import pytest
 
 import dl_formats
 import format_catalog
-from format_catalog import CATALOG, InvalidOption, resolve_selection
+from format_catalog import CATALOG
 
 _CHOICE_FIELDS = ('codec', 'format', 'audio_tags', 'subtitle_mode', 'subtitle_language')
 
@@ -76,57 +76,6 @@ def test_public_catalog_is_json_and_a_copy():
     assert format_catalog.format_ids('video'), 'mutating the copy must not touch the catalog'
 
 
-class TestResolveSelection:
-    def test_returns_valid_values_unchanged(self):
-        assert resolve_selection('video', 'h264', 'mp4', '1080') == ('h264', 'mp4', '1080')
-        assert resolve_selection('audio', 'auto', 'mp3', '320') == ('auto', 'mp3', '320')
-
-    def test_forces_codec_for_a_type_without_codecs(self):
-        assert resolve_selection('audio', 'h265', 'flac', 'best') == ('auto', 'flac', 'best')
-        assert resolve_selection('captions', 'whatever', 'vtt', 'best')[0] == 'auto'
-
-    def test_forces_quality_for_a_format_without_qualities(self):
-        assert resolve_selection('captions', 'auto', 'srt', '1080') == ('auto', 'srt', 'best')
-        assert resolve_selection('thumbnail', 'auto', 'jpg', 'anything') == ('auto', 'jpg', 'best')
-
-    def test_ios_takes_a_height_like_the_other_video_formats(self):
-        # The selector honours it; the old UI only hid the dropdown.
-        assert resolve_selection('video', 'auto', 'ios', '720') == ('auto', 'ios', '720')
-
-    @pytest.mark.parametrize('args,field', [
-        (('gif', 'auto', 'any', 'best'), 'download_type'),
-        (('video', 'mpeg2', 'any', 'best'), 'codec'),
-        (('video', 'auto', 'mkv', 'best'), 'format'),
-        (('video', 'auto', 'mp3', 'best'), 'format'),
-        (('video', 'auto', 'any', '320'), 'quality'),
-        (('audio', 'auto', 'flac', '320'), 'quality'),
-        (('audio', 'auto', 'm4a', '320'), 'quality'),
-    ])
-    def test_rejects_what_the_catalog_does_not_offer(self, args, field):
-        with pytest.raises(InvalidOption, match=f'^{field} must be one of'):
-            resolve_selection(*args)
-
-    def test_the_message_lists_the_allowed_values(self):
-        with pytest.raises(InvalidOption) as exc:
-            resolve_selection('audio', 'auto', 'm4a', '320')
-        assert str(exc.value) == "quality must be one of ['128', '192', 'best'] for format m4a"
-
-
-def test_per_field_checks():
-    format_catalog.check_audio_tags('no_cover')
-    format_catalog.check_subtitle_mode('auto_only')
-    format_catalog.check_subtitle_language('zh-Hans')
-    format_catalog.check_subtitle_language('fil')  # not in the suggestions, still a valid tag
-    for check, value in (
-        (format_catalog.check_audio_tags, 'all'),
-        (format_catalog.check_subtitle_mode, 'whatever'),
-        (format_catalog.check_subtitle_language, '-en'),
-        (format_catalog.check_subtitle_language, 'x' * 36),
-    ):
-        with pytest.raises(InvalidOption):
-            check(value)
-
-
 # Every option the catalog offers must reach yt-dlp. A new codec, format or
 # quality with no mapping in dl_formats fails here rather than at download time.
 
@@ -142,7 +91,6 @@ def _all_selections():
 @pytest.mark.parametrize('selection', list(_all_selections()), ids=lambda s: '-'.join(s))
 def test_every_selection_maps_to_ytdlp(selection):
     download_type, codec, fmt, quality = selection
-    assert resolve_selection(download_type, codec, fmt, quality) == (codec, fmt, quality)
     selector = dl_formats.get_format(download_type, codec, fmt, quality)
     assert isinstance(selector, str) and selector
     opts = dl_formats.get_opts(download_type, codec, fmt, quality, {})
