@@ -62,3 +62,16 @@ async def test_songs_can_be_canceled_when_the_disk_is_full(dq_env):  # noqa: F81
             await queue.cancel(URLS[:3])
     assert queue.queue.empty()
     assert queue.notifier.canceled.await_count == 3
+
+
+async def test_a_song_canceled_as_it_finishes_is_shown_as_finished(dq_env):  # noqa: F811
+    queue = _queue(dq_env)
+    with patch.object(DownloadQueue, START, new=AsyncMock()):
+        await queue.add_songs(SONGS[:1])
+    download = queue.queue.get(URLS[0])
+    download.info.status = "finished"
+    download.proc = MagicMock(is_alive=lambda: False)
+    await asyncio.gather(queue._post_download_cleanup(download), queue.cancel(URLS[:1]))
+    await asyncio.sleep(0)
+    assert queue.done.exists(URLS[0]) and queue.queue.empty()
+    assert queue.notifier.completed.await_count == 1 and not queue.notifier.canceled.called

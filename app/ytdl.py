@@ -1873,13 +1873,15 @@ class DownloadQueue:
                 download.info.filename = None
                 download.info.size = None
         download.close()
+        # As of now: canceling a song that is already being listed changes nothing.
+        canceled = download.canceled
         if self.queue.exists(download.info.url):
-            if not download.canceled:
+            if not canceled:
                 # First, so that being stopped in between can't lose the song. Nor may
                 # a full disk: the song is done, whether that can be written or not.
                 await self.done.put(download, must_save=False)
             await self.queue.delete(download.info.url, must_save=False)
-            if download.canceled:
+            if canceled:
                 bg_tasks.create_task(self.notifier.canceled(download.info.url), name="notify_canceled")
             else:
                 bg_tasks.create_task(self.notifier.completed(download.info), name="notify_completed")
