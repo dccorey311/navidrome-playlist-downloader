@@ -297,3 +297,19 @@ async def test_a_song_that_is_in_the_playlist_twice_is_searched_once(youtube):
     assert found["done"] == found["total"] == 3
     assert {r["index"]: r["choices"][0]["id"] for r in found["results"]} == {0: "v0", 1: "v1", 2: "v0"}
     assert len(youtube.calls) == 4
+
+
+async def test_an_import_that_is_cancelled_at_once_still_ends(youtube):
+    async with page(songs("Song0"), youtube) as p:
+        await p.open(SPOTIFY)
+        services = p.http.raw.server.app[SERVICES]
+        [alice] = services.sessions.of("alice")
+        job = services.imports.latest("alice")
+        services.runner.check_again(job, alice.creds)
+        job.cancel()
+        begun = services.runner.start(SPOTIFY, alice.creds)
+        begun.cancel()
+        await asyncio.sleep(0.05)
+        assert (job.state, begun.state) == (JobState.DONE, JobState.ERROR)
+        assert (await p.post("check-again")).status == 200
+        assert (await p.job())["error"] is None

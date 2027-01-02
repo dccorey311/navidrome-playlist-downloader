@@ -159,7 +159,12 @@ class ImportJob(Job):
         return Job.is_running(self) or (self.search is not None and self.search.is_running())
 
     def cancel(self) -> None:
-        Job.cancel(self)
+        if Job.is_running(self):
+            Job.cancel(self)
+            # Said here: a task that is cancelled before its first step never runs at all.
+            self.state = JobState.DONE if self.rows else JobState.ERROR
+            self.error = "Import cancelled."
+            self.touch()
         if self.search:
             self.search.cancel()
 
@@ -337,9 +342,6 @@ class ImportRunner:
             job.state, job.error = failed, "Navidrome is unreachable right now."
         except SubsonicError as exc:
             job.state, job.error = failed, f"Navidrome refused the search: {exc.message}"
-        except asyncio.CancelledError:
-            job.state, job.error = failed, "Import cancelled."
-            raise
         except Exception:
             log.exception("import failed")
             job.state, job.error = failed, "Something went wrong during the import."
