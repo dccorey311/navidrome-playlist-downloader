@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import logging
 import time
 from collections import OrderedDict
@@ -28,11 +29,22 @@ MAX_AGE_S = 30 * 24 * 3600
 INTERRUPTED = "The app was restarted during the search. Search again for the other songs."
 
 
+class _ImportsFile(AtomicJsonStore):
+    """Is given each import as JSON, so that only a changed one has to be written out anew."""
+
+    @staticmethod
+    def _serialize(payload: dict[str, Any]) -> str:
+        empty = AtomicJsonStore._serialize({**payload, "imports": []})
+        return f"{empty.removesuffix(']}\n')}{','.join(payload['imports'])}]}}\n"
+
+
 class ImportStore:
     def __init__(self, path: str | None = None) -> None:
         self._users: dict[str, OrderedDict[str, ImportJob]] = {}
-        self._store = AtomicJsonStore(f"{path}.json", kind="imports") if path else None
+        self._store = _ImportsFile(f"{path}.json", kind="imports") if path else None
         self._saved: object = None
+        # The JSON of each import by its id, and the version of it that this is.
+        self._json: dict[str, tuple[object, str]] = {}
         self._saving = asyncio.Lock()
         if self._store:
             self._load((self._store.load() or {}).get("imports"))
@@ -76,12 +88,7 @@ class ImportStore:
         return [(u, j) for u, jobs in self._users.items() for j in jobs.values() if j.rows]
 
     def _signature(self) -> object:
-        jobs = [job for _, job in self._finished()]
-        # With the search's id: each search counts its versions from 0.
-        return [
-            (job.id, job.version, job.search and (job.search.id, job.search.version))
-            for job in jobs
-        ]
+        return [_version(job) for _, job in self._finished()]
 
     async def save(self) -> None:
         """Write what has changed. Raises OSError, after which the next call tries again."""
@@ -92,12 +99,19 @@ class ImportStore:
 
     async def _write(self, store: AtomicJsonStore) -> None:
         async with self._saving:
-            signature = self._signature()
-            if signature == self._saved:
+            if self._signature() == self._saved:
                 return
-            imports = [{"user": user, **_to_state(job)} for user, job in self._finished()]
-            await asyncio.to_thread(store.save, {"imports": imports})
-            self._saved = signature
+            written: dict[str, tuple[object, str]] = {}
+            for user, job in self._finished():
+                known = self._json.get(job.id)
+                if known is None or known[0] != _version(job):
+                    state = {"user": user, **_to_state(job)}
+                    known = _version(job), json.dumps(state, separators=(",", ":"))
+                    await asyncio.sleep(0)  # a long one takes a moment, and others are waiting
+                written[job.id] = known
+            self._json = written
+            await asyncio.to_thread(store.save, {"imports": [text for _, text in written.values()]})
+            self._saved = [version for version, _ in written.values()]
 
     def _load(self, saved: Any) -> None:
         for item in saved if isinstance(saved, list) else []:
@@ -106,6 +120,11 @@ class ImportStore:
                     self.add(item["user"], _from_state(item))
             except (KeyError, TypeError, ValueError, AttributeError):
                 log.warning("Skipped a saved import that can't be read")
+
+
+def _version(job: ImportJob) -> object:
+    # With the search's id: each search counts its versions from 0.
+    return job.id, job.version, job.search and (job.search.id, job.search.version)
 
 
 def _to_state(job: ImportJob) -> dict[str, Any]:

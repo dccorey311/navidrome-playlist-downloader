@@ -12,6 +12,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from navidrome import imports as imports_module
 from navidrome.api import SERVICES
 from navidrome.imports import INTERRUPTED, MAX_AGE_S, MAX_PER_USER, ImportStore
 from navidrome.jobs import VIDEO_SEARCH_CONCURRENCY, ImportJob, JobState, Row
@@ -376,3 +377,34 @@ async def test_half_an_emoji_in_a_title_stops_no_saving(tmp_path):
     again = ImportStore(state)
     assert again.latest("alice").rows[0].source.title == "Song \ud83d"
     assert again.latest("bob").rows[0].source.title == "S\u00f6ng \U0001f600"
+
+
+async def test_saving_writes_out_only_the_import_that_changed(tmp_path, monkeypatch):
+    def review(title: str) -> ImportJob:
+        row = Row(0, *songs(title), MatchResult(MatchStatus.MISSING, ()))
+        return ImportJob(state=JobState.DONE, rows=[row])
+
+    written = []
+    to_state = imports_module._to_state
+    monkeypatch.setattr(
+        imports_module, "_to_state", lambda job: written.append(job.id) or to_state(job)
+    )
+    state = str(tmp_path / "imports")
+    store = ImportStore(state)
+    jobs = [review(f"Song{i}") for i in range(MAX_PER_USER)]
+    for job in jobs:
+        store.add("alice", job)
+    store.add("bob", other := review("Other"))
+    await store.save()
+    written.clear()
+    jobs[2].downloads = {0: "v0"}
+    jobs[2].touch()
+    await store.save()
+    assert written == [jobs[2].id]
+
+    store.add("alice", newest := review("Newest"))  # the oldest goes
+    await store.save()
+    again = ImportStore(state)
+    assert [job.id for job in again.of("alice")] == [*(job.id for job in jobs[1:]), newest.id]
+    assert again.get("alice", jobs[2].id).downloads == {0: "v0"}
+    assert again.latest("bob").id == other.id
