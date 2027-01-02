@@ -389,6 +389,8 @@ async def download_songs(request: web.Request) -> web.Response:
             507, "The songs couldn't be saved, maybe because the disk is full. None was queued."
         ) from exc
     job.downloads |= {song.index: song.video_id for song in body.songs}
+    for song in body.songs:
+        svc.runner.forget(job, song.index)
     job.touch()
     await _save_imports(svc)
     log.info("Queued %d songs of an import", len(videos))
