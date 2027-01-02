@@ -264,6 +264,34 @@ def test_when_beets_fails_the_song_waits_and_then_makes_way(server):
     assert server.run() is True and server.songs() == [ONE]
 
 
+def test_a_song_that_cannot_be_checked_does_not_block_the_others(server, monkeypatch):
+    real = sort_songs.problem_with
+
+    def problem_with(path, ffmpeg):
+        if path.name == "long.mp3":
+            raise sort_songs.subprocess.TimeoutExpired("ffmpeg", 600)
+        return real(path, ffmpeg)
+
+    monkeypatch.setattr(sort_songs, "problem_with", problem_with)
+    server.put("long.mp3", title="Long")
+    server.put("z.mp3")
+    for _ in range(3):
+        with contextlib.suppress(sort_songs.subprocess.TimeoutExpired):
+            server.run()
+    assert server.songs() == [ONE]
+    assert "timed out" in server.held()["long.mp3"] and server.left() == []
+
+
+def test_a_song_that_beets_never_finishes_is_not_held_and_sorted(server):
+    server.put()
+    for _ in range(sort_songs.TRIES):
+        server.tell(kill="copied")
+        with contextlib.suppress(sort_songs.BeetsFailed):
+            server.run()
+    assert server.songs() == server.listed() == []
+    assert list(server.held()) == ["a.mp3"] and server.left() == []
+
+
 def test_one_file_that_cannot_be_moved_does_not_stop_the_others(server, monkeypatch):
     server.put("stuck.mp3", title="Stuck")
     server.put()

@@ -353,16 +353,21 @@ class Sorter:
             try:
                 arrived = self.sort(path) or arrived
                 self._failed.pop(path.name, None)
-            except (BeetsFailed, OSError, MutagenError) as exc:
-                # Not the song's fault, maybe: a full disk, or a locked database.
+            except Exception as exc:
+                # Not the song's fault, maybe: a full disk, or a locked database. Whatever it is,
+                # one song must not keep the others waiting for ever.
                 self._failed[path.name] = self._failed.get(path.name, 0) + 1
                 self.log(f"Could not sort {path.name}: {exc}")
                 if self._failed[path.name] < TRIES:
                     raise
                 del self._failed[path.name]
-                if not path.exists():
+                try:  # it can have left a copy in the library
                     self._clear_up(folder, self.songs())
-                self.hold(path, f"beets could not sort it: {exc}")
+                except BeetsFailed:
+                    if not path.exists():
+                        raise
+                if path.exists():
+                    self.hold(path, f"beets could not sort it: {exc}")
         shutil.rmtree(folder)
         return arrived
 
