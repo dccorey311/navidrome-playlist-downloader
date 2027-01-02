@@ -5,6 +5,7 @@ import {
   ElementRef,
   NgZone,
   computed,
+  effect,
   inject,
   input,
   signal,
@@ -26,6 +27,7 @@ import { EMPTY, Observable, Subscription, finalize, fromEvent, last, merge, of, 
 import { copyText, saveFile } from '../clipboard';
 import { errorMessage } from '../error-message';
 import { formatDuration } from '../pipes';
+import { RowChoices, forgetChoices, saveChoices, savedChoices } from '../review-choices';
 import {
   Candidate,
   CreatedPlaylist,
@@ -48,17 +50,13 @@ import { ToastService } from '../services/toast.service';
 export type ImportPage = 'import' | 'review' | 'done';
 type Filter = MatchStatus | 'all' | 'unsure' | 'failed' | 'open';
 
-interface ReviewRow extends ImportRow {
-  choice: number;
-  selected: boolean;
+interface ReviewRow extends ImportRow, RowChoices {
   /** The video that was sent to the download queue. Says nothing about being in the library. */
   sent: string | null;
   /** Being sent at this moment. */
   sending: boolean;
-  /** What a search found, which of its choices is picked (-1: none), and whether to download it. */
+  /** What a search found; `videoChoice` is which of its choices is picked (-1: none). */
   video: VideoMatch | null;
-  videoChoice: number;
-  videoTicked: boolean;
 }
 
 /** How far the download of a song is. */
@@ -254,6 +252,16 @@ export class ImportTabComponent {
     merge(this.downloads.queueChanged, this.downloads.doneChanged, this.downloads.updated)
       .pipe(takeUntilDestroyed())
       .subscribe(() => this.listsChanged.update((count) => count + 1));
+    effect(() => {
+      const job = this.job();
+      if (job) {
+        saveChoices(job.id, this.rows(), {
+          name: this.name(),
+          isPublic: this.isPublic(),
+          onConflict: this.onConflict(),
+        });
+      }
+    });
     this.resume();
   }
 
@@ -343,18 +351,19 @@ export class ImportTabComponent {
 
   private show(job: ImportJob) {
     this.stopWork();
+    const before = savedChoices(job.id);
     const found = new Map(job.search?.results.map((result) => [result.index, result]));
     this.job.set(job);
     this.rows.set(
-      (job.rows ?? []).map((row) =>
-        asReviewRow(row, job.downloads?.[row.index], found.get(row.index)),
-      ),
+      (job.rows ?? [])
+        .map((row) => asReviewRow(row, job.downloads?.[row.index], found.get(row.index)))
+        .map((row) => ({ ...row, ...before?.pick(row) })),
     );
     this.filter.set('all');
     this.copyStatus.set('');
-    this.name.set(job.playlist_name || 'Imported playlist');
-    this.isPublic.set(false);
-    this.onConflict.set('new');
+    this.name.set(before?.playlist.name ?? (job.playlist_name || 'Imported playlist'));
+    this.isPublic.set(before?.playlist.isPublic ?? false);
+    this.onConflict.set(before?.playlist.onConflict ?? 'new');
     this.createError.set('');
     this.refreshOwnPlaylists();
     if (job.search && running(job.search)) {
@@ -375,6 +384,7 @@ export class ImportTabComponent {
 
   startOver() {
     this.stopWork();
+    forgetChoices();
     this.job.set(null);
     this.rows.set([]);
     location.hash = '#/import';
