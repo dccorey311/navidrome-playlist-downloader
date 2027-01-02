@@ -1503,7 +1503,7 @@ class PersistentQueue:
                     if isinstance(item, dict) and "key" in item and "info" in item
                 ]
                 if payload.get("schema_version") != self.store.schema_version or compact_items != items:
-                    self.store.save({"items": compact_items})
+                    self._rewrite(compact_items)
                 return compact_items
             log.warning("PersistentQueue:%s state file did not contain an items list", self.identifier)
             return []
@@ -1522,8 +1522,16 @@ class PersistentQueue:
             }
             for key, value in sorted(legacy_items, key=lambda item: item[1].timestamp)
         ]
-        self.store.save({"items": items})
+        self._rewrite(items)
         return items
+
+    def _rewrite(self, items):
+        """Save what was just read in today's format. The next change does it too,
+        so a full disk must not keep the server from starting."""
+        try:
+            self.store.save({"items": items})
+        except OSError:
+            log.exception("Could not rewrite the %s list", self.identifier)
 
     async def put(self, value, *, must_save=True):
         await self.put_all([value], must_save=must_save)
@@ -1627,8 +1635,8 @@ class DownloadQueue:
         self._fixed_options_of(info).apply_to(info)
         # A saved download can stop being addable across a restart. Dropping it
         # would lose it without a trace, so keep it as a failed entry the user
-        # can see and retry.
-        error = await self.__add_download(info, auto_start)
+        # can see and retry. It is on disk already, so a full one must not stop it.
+        error = await self.__add_download(info, auto_start, must_save=False)
         if error is not None:
             log.warning(f'could not restore download {info.url}: {error["msg"]}')
             info.status = 'error'
@@ -1805,9 +1813,9 @@ class DownloadQueue:
         await self.notifier.updated(info)
         bg_tasks.create_task(self.__start_download(download), name="start_download")
 
-    async def _schedule_upcoming_download(self, download: Download) -> None:
+    async def _schedule_upcoming_download(self, download: Download, *, must_save=True) -> None:
         download.info.status = 'scheduled'
-        await self.queue.put(download)
+        await self.queue.put(download, must_save=must_save)
         self._register_scheduled(download)
 
     def _force_start_scheduled(self, download: Download) -> None:
@@ -1965,7 +1973,7 @@ class DownloadQueue:
             claims_dir=self._claims_dir)
         return download, None
 
-    async def __add_download(self, dl, auto_start):
+    async def __add_download(self, dl, auto_start, *, must_save=True):
         download, error_message = self.__make_download(dl)
         if error_message is not None:
             return error_message
@@ -1975,13 +1983,13 @@ class DownloadQueue:
         )
         if auto_start is True:
             if is_upcoming:
-                await self._schedule_upcoming_download(download)
+                await self._schedule_upcoming_download(download, must_save=must_save)
             else:
                 download.info.status = 'queued'
-                await self.queue.put(download)
+                await self.queue.put(download, must_save=must_save)
                 bg_tasks.create_task(self.__start_download(download), name="start_download")
         else:
-            await self.pending.put(download)
+            await self.pending.put(download, must_save=must_save)
         await self.notifier.added(dl)
 
     async def __add_entry(self, entry, options: DownloadOptions, already, _add_gen=None, retry_entry=None):
@@ -2273,7 +2281,8 @@ class DownloadQueue:
                 dl.cancel()
             else:
                 dl.canceled = True
-                await self.queue.delete(id)
+                # Even on a full disk: it won't start any more, so it can't stay listed.
+                await self.queue.delete(id, must_save=False)
                 await self.notifier.canceled(id)
         return {'status': 'ok'}
 
