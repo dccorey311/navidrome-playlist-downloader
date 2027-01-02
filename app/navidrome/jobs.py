@@ -36,12 +36,9 @@ from navidrome.urls import (
     parse_playlist_url,
     resolve_spotify_short_link,
 )
-from navidrome.video_search import UNREAD, VideoMatch, find_videos
+from navidrome.video_search import UNREAD, VIDEO_SEARCH_CONCURRENCY, VideoMatch, find_videos
 
 log = logging.getLogger(__name__)
-
-# Songs looked up on YouTube at the same time. Each one is several requests.
-VIDEO_SEARCH_CONCURRENCY = 4
 
 
 class JobState(StrEnum):

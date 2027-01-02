@@ -408,3 +408,17 @@ async def test_saving_writes_out_only_the_import_that_changed(tmp_path, monkeypa
     assert [job.id for job in again.of("alice")] == [*(job.id for job in jobs[1:]), newest.id]
     assert again.get("alice", jobs[2].id).downloads == {0: "v0"}
     assert again.latest("bob").id == other.id
+
+
+async def test_cancelled_searches_do_not_pile_up(youtube):
+    youtube.hold = threading.Event()
+    async with page(songs(*TITLES), youtube) as p:
+        await p.open(SPOTIFY)
+        for _ in range(3):
+            await p.post("search", {"rows": list(range(30))})
+            await asyncio.sleep(0.05)
+            await p.post("search/cancel")
+        youtube.hold.set()
+        await p.post("search", {"rows": [0]})
+        assert (await p.search())["results"][0]["status"] == "matched"
+    assert youtube.most_running <= VIDEO_SEARCH_CONCURRENCY

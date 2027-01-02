@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import re
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import Any
@@ -427,6 +428,13 @@ def _plain(track: SourceTrack) -> SourceTrack:
     return replace(track, title=strip_clean_label(track.title))
 
 
+# Songs looked up on YouTube at the same time. Each one is several requests.
+VIDEO_SEARCH_CONCURRENCY = 4
+# Of their own: a request goes on after its search was cancelled. When YouTube hangs, a few
+# cancelled searches would otherwise take every thread that matching and saving need.
+_THREADS = ThreadPoolExecutor(VIDEO_SEARCH_CONCURRENCY, "youtube-search")
+
+
 async def find_videos(
     source: SourceTrack, extract: Extractor, threshold: float, *, own: str | None = None
 ) -> VideoMatch:
@@ -453,7 +461,7 @@ async def find_videos(
     async def get(url: str, options: dict[str, Any]) -> dict[str, Any]:
         nonlocal failed
         try:
-            return await asyncio.to_thread(extract, url, options)
+            return await asyncio.get_running_loop().run_in_executor(_THREADS, extract, url, options)
         except YouTubeRefused:
             raise
         except ProviderError as exc:
