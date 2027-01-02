@@ -184,9 +184,14 @@ def score_candidate(source: SourceTrack, candidate: Song) -> float:
     return round(min(1.0, max(0.0, score)), 4)
 
 
-def rank_candidates(source: SourceTrack, songs: list[Song]) -> list[ScoredCandidate]:
-    """Score, de-duplicate by song id and sort best-first (ties: closer duration, then id)."""
-    seen: dict[str, ScoredCandidate] = {}
+def rank_candidates(
+    source: SourceTrack, songs: list[Song], seen: dict[str, ScoredCandidate] | None = None
+) -> list[ScoredCandidate]:
+    """Score, de-duplicate by song id and sort best-first (ties: closer duration, then id).
+
+    *seen* holds the songs scored before. They are ranked too, and the new ones join them.
+    """
+    seen = {} if seen is None else seen
     for song in songs:
         if song.id not in seen:
             seen[song.id] = ScoredCandidate(song, score_candidate(source, song))
@@ -228,14 +233,13 @@ def match_track(source: SourceTrack, library: Library, threshold: float) -> Matc
     The last look is therefore for the same title in any spelling, and for no other: a merely
     similar one ("Interlude 2") would be a different song.
     """
-    songs: list[Song] = []
+    seen: dict[str, ScoredCandidate] = {}
     ranked: list[ScoredCandidate] = []
     status = MatchStatus.MISSING
 
     def rank(found: list[Song]) -> None:
         nonlocal ranked, status
-        songs.extend(found)
-        ranked = rank_candidates(source, songs)
+        ranked = rank_candidates(source, found, seen)
         status = classify(ranked[0].score if ranked else None, threshold)
         # Many songs share a title, and a name can hide another recording.
         sure = any(a.strip() for a in source.artists) and (

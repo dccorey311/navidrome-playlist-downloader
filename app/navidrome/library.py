@@ -45,8 +45,9 @@ class Library:
             if not word.startswith(longest):
                 break
             hits.update(self._by_word[word])
-        starts = [f" {word}" for word in words]
-        found = [i for i in hits if all(start in self._texts[i] for start in starts)]
+        found = list(hits)
+        for word in words:
+            found = [i for i in found if f" {word}" in self._texts[i]]
         key = title_key(query)
         found.sort(key=lambda i: (self._keys[i] != key, len(self._texts[i]), i))
         return [self._songs[i] for i in found[:count]]

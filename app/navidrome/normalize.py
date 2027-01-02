@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from functools import lru_cache
 
 _DASHES = re.compile(r"[\u2010-\u2015\u2212]")
 _FEAT_WORD = r"(?:feat\.?|ft\.?|featuring|with)"
@@ -43,9 +44,15 @@ _YT_JUNK_TRAILING = re.compile(
 _YT_PIPE = re.compile(r"\s+[|\u2502]\s+.*$")
 _CHANNEL_SUFFIX = re.compile(r"(?:\s*-\s*topic|vevo|\s+official|\s+oficial)\s*$", re.IGNORECASE)
 
+# One track is compared with up to 50 songs per search, and the same names come back all the time.
+# Bounded, because memory is tight: a few MB when all are full.
+_remembered = lru_cache(maxsize=4096)
+
 
 def fold(text: str) -> str:
     """Lowercase, fold accents (NFKD), unify dashes and quotes."""
+    if text.isascii():
+        return text.lower()
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text if not unicodedata.combining(ch))
     text = _DASHES.sub("-", text).replace("\u2019", "'").replace("\u2018", "'")
@@ -54,10 +61,10 @@ def fold(text: str) -> str:
 
 def _finish(text: str) -> str:
     text = text.replace("&", " and ").replace("+", " and ")
-    text = _NON_WORD.sub(" ", text)
-    return _SPACES.sub(" ", text).strip()
+    return " ".join(_NON_WORD.sub(" ", text).split())
 
 
+@_remembered
 def normalize_text(text: str) -> str:
     """Comparable words of any text, with nothing left out."""
     return _finish(fold(text))
@@ -78,16 +85,19 @@ def strip_versions(text: str) -> str:
     return text.strip()
 
 
+@_remembered
 def normalize_title(title: str) -> str:
     """Comparable core title: folded, featuring/version info and punctuation removed."""
     return _finish(strip_versions(strip_featuring(fold(title))))
 
 
+@_remembered
 def normalize_title_bare(title: str) -> str:
     """Like :func:`normalize_title` but also drops every bracketed part."""
     return _finish(_ANY_BRACKET.sub("", strip_versions(strip_featuring(fold(title)))))
 
 
+@_remembered
 def normalize_artist(artist: str) -> str:
     text = _finish(strip_featuring(fold(artist)))
     return _LEADING_THE.sub("", text)
@@ -112,6 +122,7 @@ _SPELLINGS = {"to": "2", "too": "2", "two": "2", "for": "4", "four": "4"}
 _SPELLINGS |= {"you": "u", "are": "r", "and": "n"}
 
 
+@_remembered
 def title_key(title: str) -> str:
     """Equal for titles that differ only in spacing, punctuation, script or "2" for "to"."""
     words = to_latin(normalize_title(title)).split()
@@ -201,17 +212,24 @@ _ALBUMS = {
 _ALBUM = {kind: re.compile(rf"\b(?:{words})(?!\w)") for kind, words in _ALBUMS.items()}
 
 
-def _without_names(text: str, title: str, artists: list[str]) -> str:
-    """The words of *text* without the song's own name and its artists."""
-    words = normalize_text(text)
+@lru_cache(maxsize=64)
+def _own_names(title: str, artists: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    """What finds a song's own name and its artists in words, the longest first."""
     song, _, version = title.rpartition(" - ")
     named = [*_RECORDING.values(), _OTHER_VERSION]
     if song and any(pattern.search(normalize_text(version)) for pattern in named):
         title = song  # "Song - Sped Up": the version is not part of the name
     own = [normalize_title_bare(title), *(normalize_text(artist) for artist in artists)]
-    for name in sorted(filter(None, own), key=len, reverse=True):
+    names = sorted(filter(None, own), key=len, reverse=True)
+    return tuple(re.compile(rf"\b{re.escape(name)}\b") for name in names)
+
+
+def _without_names(text: str, title: str, artists: list[str]) -> str:
+    """The words of *text* without the song's own name and its artists."""
+    words = normalize_text(text)
+    for name in _own_names(title, tuple(artists)):
         # A mark, so that the words around it don't become neighbours.
-        words = re.sub(rf"\b{re.escape(name)}\b", "/", words, count=1)
+        words = name.sub("/", words, count=1)
     return words
 
 
@@ -316,6 +334,7 @@ _PLAIN_VERSION_WORDS = re.compile(
 )
 
 
+@_remembered
 def version_names(title: str) -> frozenset[str]:
     """What tells a version from others of its kind: "(Molella Radio Edit)" -> {"molella"}."""
     found = " ".join(_NAMED_VERSION.findall(strip_featuring(fold(title))))
