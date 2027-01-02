@@ -85,14 +85,18 @@ class ImportStore:
 
     async def save(self) -> None:
         """Write what has changed. Raises OSError, after which the next call tries again."""
-        if self._store is None:
-            return
+        if self._store is not None:
+            # A stop of the server cancels the caller, not the write: the last save has to
+            # wait for it, or the older one could land on top.
+            await asyncio.shield(asyncio.create_task(self._write(self._store)))
+
+    async def _write(self, store: AtomicJsonStore) -> None:
         async with self._saving:
             signature = self._signature()
             if signature == self._saved:
                 return
             imports = [{"user": user, **_to_state(job)} for user, job in self._finished()]
-            await asyncio.to_thread(self._store.save, {"imports": imports})
+            await asyncio.to_thread(store.save, {"imports": imports})
             self._saved = signature
 
     def _load(self, saved: Any) -> None:

@@ -14,8 +14,8 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from navidrome.api import SERVICES
 from navidrome.imports import INTERRUPTED, MAX_AGE_S, MAX_PER_USER, ImportStore
-from navidrome.jobs import VIDEO_SEARCH_CONCURRENCY, ImportJob, JobState
-from navidrome.matcher import MatchStatus
+from navidrome.jobs import VIDEO_SEARCH_CONCURRENCY, ImportJob, JobState, Row
+from navidrome.matcher import MatchResult, MatchStatus
 from navidrome.providers.base import SourcePlaylist, SourceTrack
 from navidrome.providers.youtube import YouTubeRefused
 from navidrome.security import login_guard
@@ -335,3 +335,32 @@ async def test_a_second_short_search_is_saved_too(youtube, tmp_path):
             await http.raw.server.app[SERVICES].imports.save()
         [saved] = ImportStore(state).of("alice")
         assert set(saved.videos) == {0, 1}
+
+
+async def test_a_save_cut_off_by_a_stop_does_not_undo_the_last_one(tmp_path):
+    state = str(tmp_path / "imports")
+    store = ImportStore(state)
+    missing = MatchResult(MatchStatus.MISSING, ())
+    job = ImportJob(state=JobState.DONE, rows=[Row(0, *songs("One"), missing)])
+    store.add("alice", job)
+    write, begun, go_on = store._store.save, threading.Event(), threading.Event()
+
+    def slow_disk(data):
+        if not begun.is_set():
+            begun.set()
+            go_on.wait(5)
+        write(data)
+
+    store._store.save = slow_disk
+    first = asyncio.create_task(store.save())
+    await asyncio.to_thread(begun.wait, 5)
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    job.downloads = {0: "v0"}
+    job.touch()
+    last = asyncio.create_task(store.save())
+    await asyncio.sleep(0.1)
+    go_on.set()
+    await last
+    await asyncio.sleep(0.1)
+    assert ImportStore(state).latest("alice").downloads == {0: "v0"}
