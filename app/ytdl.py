@@ -196,11 +196,14 @@ class _StatusPipe:
         self._writer.close()
 
     def get(self):
-        """The next report, or None once the process is gone."""
+        """The next report, or None once the process is gone. Raises TimeoutError
+        when none came for _STALL_SECONDS."""
         try:
-            return self._reader.recv()
+            if self._reader.poll(_STALL_SECONDS):
+                return self._reader.recv()
         except (EOFError, OSError):  # OSError: it was killed while it wrote
             return None
+        raise TimeoutError
 
 
 def _exit_reason(exitcode: Optional[int]) -> str:
@@ -238,6 +241,11 @@ _DOWNLOAD_RETRIES = 10
 # before yt-dlp skips it.
 _RETRY_SLEEP_MAX_SECONDS = 60
 
+# A process that reports nothing for this long hangs, and is killed: it would
+# keep its slot for ever, and a few of those stop the queue for everybody.
+# The longest silences of a healthy one are the retries above, up to about
+# fifteen minutes with a timeout before each wait, and converting a long file.
+_STALL_SECONDS = 1800
 
 # How long the other songs wait for a retry once YouTube has refused one.
 _REFUSED_PAUSE_SECONDS = 600
@@ -940,6 +948,7 @@ class Download:
         self.tmpfilename = None
         self.status_queue = None
         self.proc = None
+        self.stalled = False
         self.loop = None
         self.notifier = None
         self._executor = None
@@ -1075,7 +1084,9 @@ class Download:
                 SongNamePreProcessor(
                     ydl, directory=self.download_dir, claims=self.claims,
                     clip=clip_label(self.info.clip_start, self.info.clip_end),
-                    problem=check.problem),
+                    problem=check.problem,
+                    # Waiting for another download can take long, but is no stall.
+                    waiting=lambda: self.status_queue.put({'status': 'postprocessing'})),
                 when='pre_process',
             )
         return ydl
@@ -1194,7 +1205,7 @@ class Download:
             log.info(f"Download interrupted: {self.info.title}")
 
     async def start(self, notifier, executor=None):
-        """Run the download, and once more if its process dies without a word.
+        """Run the download, and once more if its process dies or hangs without a word.
 
         yt-dlp's own failures arrive as an 'error' status with a message. A
         process that is killed or crashes sends nothing, which says nothing
@@ -1204,7 +1215,10 @@ class Download:
             await self._run_process(notifier, executor)
             if self.canceled or self.info.status in ('finished', 'error'):
                 return
-            reason = f'The download process stopped unexpectedly ({_exit_reason(self.proc.exitcode)})'
+            if self.stalled:
+                reason = f'The download made no progress for {_STALL_SECONDS // 60} minutes'
+            else:
+                reason = f'The download process stopped unexpectedly ({_exit_reason(self.proc.exitcode)})'
             log.error(f"{reason} while '{self.info.status}': {self.info.title}")
             if last_try:
                 self.info.msg = f'{reason}, twice. Try again, and see the server log if it keeps happening.'
@@ -1220,6 +1234,7 @@ class Download:
 
     async def _run_process(self, notifier, executor):
         log.info(f"Preparing download for: {self.info.title}")
+        self.stalled = False
         self.status_queue = _StatusPipe()
         self.proc = _MP_CTX.Process(target=self._download)
         self.proc.start()
@@ -1320,6 +1335,13 @@ class Download:
                 # stop polling instead of raising a noisy background-task error.
                 log.info(f"Status polling stopped (executor shut down) for: {self.info.title}")
                 return
+            except TimeoutError:
+                if not self.running():
+                    return  # gone, though something still holds its pipe open
+                log.error(f"No progress for {_STALL_SECONDS} seconds, killing the process of: {self.info.title}")
+                self.stalled = True
+                self._signal_group(signal.SIGKILL)
+                continue  # what it still said, then the end
             if status is None:
                 log.info(f"Status update finished for: {self.info.title}")
                 return
