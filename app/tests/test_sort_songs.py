@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import sys
@@ -48,6 +49,14 @@ class Server:
         path.parent.mkdir(exist_ok=True)
         self.make(*pictures, **tags).replace(path)
         return path
+
+    def reset(self) -> None:
+        """As if nothing had been sorted yet."""
+        for name in self.listed():
+            (self.library / name).unlink()
+        sort_songs.shutil.rmtree(self.downloads / ".held", ignore_errors=True)
+        self.tell(songs={})
+        self.restart()
 
     def run(self) -> bool:
         return self.sorter.once()
@@ -134,6 +143,62 @@ def test_a_power_cut_loses_and_doubles_nothing(server, step):
     assert server.left() == [] and server.held() == {}
 
 
+@pytest.mark.parametrize("written", ["", '{"name": "a.m'])
+def test_a_power_cut_while_a_song_is_taken_does_not_stop_the_sorting(server, written):
+    server.put()
+    folder = server.downloads / ".sorting/1-x"
+    folder.mkdir(parents=True)
+    (folder / "song.json").write_text(written)
+    assert server.run() is True
+    assert server.songs() == [ONE] and server.left() == []
+
+
+@pytest.mark.parametrize("tags, arrives", [
+    ({}, True), ({"album": None}, False), ({"renamed": True}, False)])
+def test_a_stop_at_any_step_changes_nothing_about_the_end(server, monkeypatch, tags, arrives):
+    """The script itself is stopped, after each file that it moves and each call of beets."""
+    server.sorter.ffmpeg = None
+    other = server.library / "theirs.mp3"  # beets doesn't know it
+    album = tags.get("album", "Album")
+    server.make(album=album).replace(other)
+    with open(other, "ab") as file:
+        file.write(b"another copy")
+    if "renamed" in tags:
+        server.tell(rename="Song (Live)")
+    step, left = 0, 0
+
+    def counted(real):
+        def call(*args, **kwargs):
+            nonlocal left
+            result = real(*args, **kwargs)
+            left -= 1
+            if left == 0:
+                raise KeyboardInterrupt
+            return result
+        return call
+
+    while left <= 0:  # until a run has fewer steps
+        step += 1
+        server.put(album=album)
+        with monkeypatch.context() as patch, contextlib.suppress(KeyboardInterrupt):
+            left = step
+            patch.setattr(sort_songs.os, "replace", counted(sort_songs.os.replace))
+            patch.setattr(server.sorter, "_beet", counted(server.sorter._beet))
+            server.run()
+        server.restart()
+        server.sorter.ffmpeg = None
+        server.run()
+        assert other.exists(), step
+        assert server.left() == [], step
+        arrived = [name for name in server.songs() if name != other.name]
+        assert server.listed() == arrived == ([ONE] if arrives else []), step
+        assert list(server.held()) == ([] if arrives else ["a.mp3"]), step
+        if arrives:
+            assert ID3(server.library / ONE).getall("USLT"), step
+        server.reset()
+    assert step > 4
+
+
 def test_a_song_that_is_there_already_is_not_doubled(server):
     server.put(title="One Kiss", artist="Calvin Harris, Dua Lipa")
     server.run()
@@ -144,6 +209,14 @@ def test_a_song_that_is_there_already_is_not_doubled(server):
     assert list(server.held()) == ["b.mp3"]
     assert "in your library already: " in server.held()["b.mp3"]
     assert len(server.songs()) == 3
+
+
+@pytest.mark.parametrize("one, other, same", [
+    ("तेरा", "तेरी", False), ("รัก", "รก", False), ("Café", "Cafe\u0301", True), ("I ❤️ U", "i ❤ u", True),
+    ("Don't Stop", "DON’T STOP!", True), ("7/11", "711", False),
+])
+def test_which_titles_are_the_same(one, other, same):
+    assert (sort_songs.song_key(one, "Ana") == sort_songs.song_key(other, "Ana")) is same
 
 
 def test_a_song_whose_file_was_deleted_can_come_back(server):
@@ -199,6 +272,34 @@ def test_when_beets_fails_the_song_waits_and_then_makes_way(server):
     assert server.run() is True and server.songs() == [ONE]
 
 
+def test_a_song_that_cannot_be_checked_does_not_block_the_others(server, monkeypatch):
+    real = sort_songs.problem_with
+
+    def problem_with(path, ffmpeg):
+        if path.name == "long.mp3":
+            raise sort_songs.subprocess.TimeoutExpired("ffmpeg", 600)
+        return real(path, ffmpeg)
+
+    monkeypatch.setattr(sort_songs, "problem_with", problem_with)
+    server.put("long.mp3", title="Long")
+    server.put("z.mp3")
+    for _ in range(3):
+        with contextlib.suppress(sort_songs.subprocess.TimeoutExpired):
+            server.run()
+    assert server.songs() == [ONE]
+    assert "timed out" in server.held()["long.mp3"] and server.left() == []
+
+
+def test_a_song_that_beets_never_finishes_is_not_held_and_sorted(server):
+    server.put()
+    for _ in range(sort_songs.TRIES):
+        server.tell(kill="copied")
+        with contextlib.suppress(sort_songs.BeetsFailed):
+            server.run()
+    assert server.songs() == server.listed() == []
+    assert list(server.held()) == ["a.mp3"] and server.left() == []
+
+
 def test_one_file_that_cannot_be_moved_does_not_stop_the_others(server, monkeypatch):
     server.put("stuck.mp3", title="Stuck")
     server.put()
@@ -240,6 +341,44 @@ def test_odd_names(server):
         server.put(name, title=title)
     server.run()
     assert len(server.songs()) == 3 and server.held() == {}
+
+
+def test_a_song_is_never_held_without_its_reason(server, monkeypatch):
+    server.put(album=None)
+    real = sort_songs.os.replace
+
+    def stopped(old, new):
+        real(old, new)
+        if Path(new).parent.name == ".held":
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(sort_songs.os, "replace", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        server.run()
+    monkeypatch.setattr(sort_songs.os, "replace", real)
+    server.restart()
+    server.run()
+    assert list(server.held()) == ["a.mp3"] and server.left() == []
+    assert [p.name for p in (server.downloads / ".held").glob("*.mp3")] == ["a.mp3"]
+
+
+@pytest.mark.parametrize("stem", ["夜" * 83, "caf\udce9"])
+def test_a_song_with_an_odd_name_is_held_with_its_reason(server, monkeypatch, stem):
+    """One of nearly 255 bytes, and one with a byte that is no UTF-8."""
+    def checked(real):
+        def call(path, *args, **kwargs):  # Windows counts characters instead
+            if len(Path(path).name.encode("utf-8", "surrogateescape")) > 255:
+                raise OSError(36, "File name too long")
+            return real(path, *args, **kwargs)
+        return call
+
+    for name in ("write_text", "exists"):
+        monkeypatch.setattr(sort_songs.Path, name, checked(getattr(Path, name)))
+    monkeypatch.setattr(sort_songs.os, "fsencode", lambda text: text.encode("utf-8", "surrogateescape"))
+    server.put(f"{stem}.mp3", album=None)
+    server.run()
+    assert ["no album" in reason for reason in server.held().values()] == [True]
+    assert server.left() == []
 
 
 def test_two_held_songs_of_one_name_are_both_kept(server):

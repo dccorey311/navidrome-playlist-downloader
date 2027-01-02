@@ -17,6 +17,7 @@ import pytest_asyncio
 import socketio
 from aiohttp import CookieJar, web
 from aiohttp.test_utils import TestClient, TestServer
+from yt_dlp.cookies import YoutubeDLCookieJar
 
 import main
 from tests.fake_navidrome import FakeNavidrome
@@ -237,6 +238,18 @@ async def test_a_cookies_file_of_up_to_a_megabyte_can_be_uploaded(user, monkeypa
     big = await user.post("/api/import", json={"url": "x" * 300_000}, headers=user.csrf)
     assert big.status == 413
     assert (await user.post("/add", data=b"x" * 2_000_000, headers=user.csrf)).status == 413
+
+
+async def test_uploaded_cookies_from_an_editor_can_be_read_by_ytdlp(user):
+    try:
+        content = b"\xef\xbb\xbf" + COOKIES  # as Windows' Notepad can save it
+        assert (await user.post("/upload-cookies", data={"cookies": content}, headers=user.csrf)).status == 200
+        jar = YoutubeDLCookieJar(main.COOKIES_PATH)
+        jar.load()
+        assert [c.name for c in jar] == ["SID"]
+    finally:
+        Path(main.COOKIES_PATH).unlink(missing_ok=True)
+        main.config.remove_runtime_override("cookiefile")
 
 
 async def connect(server, http, transport):

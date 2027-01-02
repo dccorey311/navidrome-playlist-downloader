@@ -57,6 +57,18 @@ async def test_the_reason_reaches_the_page_and_outlives_a_restart(env):
     assert "held_as" not in info.to_public_dict()
 
 
+async def test_a_song_that_is_held_again_under_the_same_name_is_noticed_again(env):
+    """Somebody emptied .held and tried the download once more."""
+    queue = DownloadQueue(env, AsyncMock())
+    await finished(queue)
+    hold(env)
+    await queue.note_held_songs()
+    again = await finished(queue)
+    hold(env, at=time.time() + 2)
+    await queue.note_held_songs()
+    assert again.status == "error"
+
+
 async def test_only_the_latest_download_of_that_name_is_meant(env):
     queue = DownloadQueue(env, AsyncMock())
     first, second = await finished(queue, 1), await finished(queue, 2)

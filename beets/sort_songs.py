@@ -34,6 +34,7 @@ from mutagen.mp3 import MP3, BitrateMode
 QUIET_S = 120  # how long a file must not change before it counts as complete
 LOOK_S = 20
 TRIES = 3  # before a song is held that beets itself can't handle
+MAX_STEM_BYTES = 200
 MIN_COVER_PIXELS = 200
 MAX_COVER_SLANT = 0.03
 MAX_SECONDS_OFF = 2.0
@@ -52,6 +53,7 @@ lyrics:
 """
 
 NO_ALBUM = "It has no album, so Navidrome would show it under [Unknown Album]."
+CHANGED = "beets changed its name, album or cover."
 TAGS = {"TIT2": "title", "TPE1": "artist", "TALB": "album"}
 PLACEHOLDER = re.compile(
     r"[\[<(]?\s*unknown (?:album|artist|title)\s*[\])>]?|[\[<]unknown[\]>]", re.IGNORECASE
@@ -188,7 +190,14 @@ def identity(path):
 
 
 def words(text):
-    return re.sub(r"\W+", " ", unicodedata.normalize("NFKC", text).casefold()).strip()
+    text = unicodedata.normalize("NFKC", text).casefold()
+    # The vowel signs of Hindi, Thai and others are no "word characters", but tell words apart.
+    # \ufe0e and \ufe0f only choose how an emoji looks.
+    def sign(found):
+        mark = unicodedata.category(found[0])[0] == "M" and found[0] not in "\ufe0e\ufe0f"
+        return found[0] if mark else " "
+
+    return " ".join(re.sub(r"\W", sign, text).split())
 
 
 def song_key(title, artist):
@@ -258,15 +267,20 @@ class Sorter:
     def hold(self, path, reason):
         """Keep a song out of sight, with the reason where the Playlist Downloader finds it."""
         self.held.mkdir(exist_ok=True)
-        target, number = self.held / path.name, 1
+        # Room for what is added to the name: a file system allows 255 bytes.
+        stem = path.stem
+        if len(os.fsencode(stem)) > MAX_STEM_BYTES:
+            stem = os.fsencode(stem)[:MAX_STEM_BYTES].decode("utf-8", "ignore")
+        target, number = self.held / f"{stem}{path.suffix}", 1
         while target.exists():
             number += 1
-            target = self.held / f"{path.stem} ({number}){path.suffix}"
-        os.replace(path, target)
+            target = self.held / f"{stem} ({number}){path.suffix}"
+        # The reason first: when this stops in between, the song is looked at again.
         note = {"file": path.name, "kept_as": target.name, "reason": reason, "time": time.time()}
         part = self.held / f".{target.name}.part"
-        part.write_text(json.dumps(note, ensure_ascii=False), encoding="utf-8")
+        part.write_text(json.dumps(note), encoding="utf-8")
         os.replace(part, self.held / f"{target.name}.json")
+        os.replace(path, target)
         self.log(f"Held back {path.name}: {reason}")
 
     def _twin(self, path, songs):
@@ -293,12 +307,16 @@ class Sorter:
         """Bring one song from the hidden folder into the library, or hold it."""
         if problem := problem_with(path, self.ffmpeg):
             return self.hold(path, problem)
+        note = read_note(path.parent)
         before = identity(path)
+        if note.get("identity", before) != before:  # taken back, and then stopped
+            return self.hold(path, CHANGED)
         songs = self.songs()
         if twin := self._twin(path, songs):
             with contextlib.suppress(ValueError):
                 twin = twin.relative_to(self.library)
             return self.hold(path, f"It is in your library already: {twin}")
+        write_note(path.parent, {"name": path.name, "identity": before, "known": list(songs)})
         _, said = self._beet("import", "-q", "-A", str(path))
         new = {n: song for n, song in self.songs().items() if n not in songs}
         if len(new) != 1:
@@ -309,37 +327,59 @@ class Sorter:
         if not arrived.exists() or path.exists():
             self.forget(number)
             raise BeetsFailed(f"The file wasn't moved. {said[-300:]}")
+        return self._finish(path, number, arrived, before)
+
+    def _finish(self, path, number, arrived, before):
+        """Add the lyrics to a song that beets has moved, and take it back if it isn't the same."""
         try:
             self._beet("lyrics", f"id:{number}", timeout=300)
         except BeetsFailed as exc:
             self.log(f"No lyrics for {path.name}: {exc}")
         problem = problem_with(arrived, self.ffmpeg)
         if not problem and identity(arrived) != before:
-            problem = "beets changed its name, album or cover."
+            problem = CHANGED
         if problem:
-            self.forget(number)
+            # In this order, so that it is never in the library without beets knowing it.
             move(arrived, path)
+            self.forget(number)
+            write_note(path.parent, {"name": path.name, "identity": before, "known": None})
             return self.hold(path, problem)
         self.log(f"Sorted {path.name} into {arrived}")
         return arrived
 
     def _sort_folder(self, folder):
         """Sort the song in its own hidden folder, then remove that."""
-        arrived = None
-        for path in [p for p in folder.iterdir() if is_song(p)]:
+        arrived, paths = None, [p for p in folder.iterdir() if is_song(p)]
+        note = read_note(folder)
+        if not paths and note.get("known") is not None:
+            # Stopped after beets had moved it. The one it didn't know before is this song.
+            new = [(n, song[0]) for n, song in self.songs().items() if n not in note["known"]]
+            if len(new) == 1 and new[0][1].exists():
+                return self._finish_stopped(folder, note, *new[0])
+        for path in paths:
             try:
                 arrived = self.sort(path) or arrived
                 self._failed.pop(path.name, None)
-            except (BeetsFailed, OSError, MutagenError) as exc:
-                # Not the song's fault, maybe: a full disk, or a locked database.
+            except Exception as exc:
+                # Not the song's fault, maybe: a full disk, or a locked database. Whatever it is,
+                # one song must not keep the others waiting for ever.
                 self._failed[path.name] = self._failed.get(path.name, 0) + 1
                 self.log(f"Could not sort {path.name}: {exc}")
                 if self._failed[path.name] < TRIES:
                     raise
                 del self._failed[path.name]
-                if not path.exists():
+                try:  # it can have left a copy in the library
                     self._clear_up(folder, self.songs())
-                self.hold(path, f"beets could not sort it: {exc}")
+                except BeetsFailed:
+                    if not path.exists():
+                        raise
+                if path.exists():
+                    self.hold(path, f"beets could not sort it: {exc}")
+        shutil.rmtree(folder)
+        return arrived
+
+    def _finish_stopped(self, folder, note, number, song):
+        arrived = self._finish(folder / note["name"], number, song, note["identity"])
         shutil.rmtree(folder)
         return arrived
 
@@ -363,14 +403,20 @@ class Sorter:
     def _clear_up(self, folder, songs):
         """Undo what beets had half done with the song in *folder*."""
         listed = {path for path, *_ in songs.values()}
-        for number, (path, *_) in songs.items():
-            if path.parent == folder:
-                self.forget(number)
         left = next((p for p in folder.iterdir() if is_song(p)), None)
-        note = folder / "song.json"
-        if left is None and not note.exists():
+        wanted = read_note(folder)
+        known = wanted.get("known")
+        for number, (path, *_) in songs.items():
+            # The second is a song that was being taken back from the library.
+            if path.parent == folder or (
+                    left and known is not None and number not in known and not path.exists()):
+                self.forget(number)
+        if left is None and known is not None and any(
+                number not in known and path.exists() for number, (path, *_) in songs.items()):
+            return  # beets was done with it
+        # Without beets having had it, a file like it in the library is another one.
+        if wanted.get("known", ()) is None or (left is None and not wanted):
             return
-        wanted = json.loads(note.read_text(encoding="utf-8")) if note.exists() else None
         for path in [p for p in self.library.rglob("*") if is_song(p)]:
             if left is not None:
                 # beets copies to another disk and then deletes the file here.
@@ -407,9 +453,8 @@ class Sorter:
         """Move a song out of sight, into a folder of its own: two can have the same name."""
         self.work.mkdir(exist_ok=True)
         folder = Path(tempfile.mkdtemp(prefix=f"{time.time_ns()}-", dir=self.work))
-        note = {"name": path.name, "identity": identity(path)}
         try:
-            (folder / "song.json").write_text(json.dumps(note), encoding="utf-8")
+            write_note(folder, {"name": path.name, "identity": identity(path), "known": None})
             os.replace(path, folder / path.name)
         except OSError:
             shutil.rmtree(folder)
@@ -449,6 +494,21 @@ def is_song(path):
     return path.suffix.lower() == ".mp3" and not path.name.startswith(".") and path.is_file()
 
 
+def write_note(folder, note):
+    """*known*: the numbers of beets' songs before this one, or None until beets gets it."""
+    part = folder / "song.json.part"
+    part.write_text(json.dumps(note), encoding="utf-8")
+    os.replace(part, folder / "song.json")
+
+
+def read_note(folder):
+    """What take() wrote about the song, or {} if it was stopped while writing."""
+    try:
+        return json.loads((folder / "song.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
 def digest(path):
     found = hashlib.sha256()
     with open(path, "rb") as file:
@@ -473,6 +533,8 @@ def main():
     parser.add_argument("--downloads", default="/Downloads")
     parser.add_argument("--library", default="/Music")
     options = parser.parse_args()
+    # A name can have bytes that are no text, which would stop everything here.
+    sys.stdout.reconfigure(errors="backslashreplace")
     sorter = Sorter(options.downloads, options.library, log=lambda text: print(text, flush=True))
     for name in (signal.SIGTERM, signal.SIGINT):
         # The song that is being sorted is finished first.
