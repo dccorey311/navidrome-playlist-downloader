@@ -91,6 +91,19 @@ describe('PlaylistsTabComponent', () => {
     expect(button('Remove selected').disabled).toBe(true);
   });
 
+  it('removes songs once when the button is pressed twice', () => {
+    open();
+    press(boxes()[0]);
+    const remove = button('Remove selected');
+    remove.click();
+    remove.click();
+    http
+      .expectOne(`${url}/remove`)
+      .flush({ error: 'Navidrome is unreachable.' }, { status: 502, statusText: 'Bad Gateway' });
+    fixture.detectChanges();
+    expect(boxes()[0].checked).toBe(true);
+  });
+
   it('reorders, and removes nothing until the order is saved', () => {
     open();
     expect(button('Save order').disabled).toBe(true);

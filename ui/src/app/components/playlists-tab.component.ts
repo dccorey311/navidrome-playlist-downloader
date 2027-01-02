@@ -17,7 +17,7 @@ import {
   faTimesCircle,
   faTrashAlt,
 } from '@fortawesome/free-solid-svg-icons';
-import { Observable, Subscription } from 'rxjs';
+import { Observable, Subscription, tap } from 'rxjs';
 import { errorMessage } from '../error-message';
 import { formatDuration } from '../pipes';
 import {
@@ -143,11 +143,19 @@ export class PlaylistsTabComponent {
 
   removeTicked() {
     const tracks = this.detail()?.tracks ?? [];
-    const entries = [...this.ticked()].map((position) => ({
+    const ticked = this.ticked();
+    if (!ticked.size) {
+      return;
+    }
+    const entries = [...ticked].map((position) => ({
       index: tracks[position].index,
       id: tracks[position].id,
     }));
-    this.act((id) => this.api.removeTracks(id, entries));
+    // At once, so that a second press can't remove the songs that move up.
+    this.ticked.set(new Set());
+    this.act((id) =>
+      this.api.removeTracks(id, entries).pipe(tap({ error: () => this.ticked.set(ticked) })),
+    );
   }
 
   saveOrder() {
