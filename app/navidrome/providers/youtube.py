@@ -70,6 +70,13 @@ QUICK_LOOK = {
     }
 }
 
+# What a video's page says about it, without asking any player.
+PAGE_ONLY = {
+    "extractor_args": {
+        "youtube": {"player_client": ["web"], "player_skip": ["js"], "skip": ["hls", "dash"]}
+    }
+}
+
 Extractor = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 
@@ -348,7 +355,9 @@ class YouTubeProvider:
             url = f"https://www.youtube.com/watch?v={entry['id']}"
             async with semaphore:
                 try:
-                    full = await asyncio.to_thread(self._extract, url, {"noplaylist": True})
+                    full = await asyncio.to_thread(
+                        self._extract, url, {"noplaylist": True, **PAGE_ONLY}
+                    )
                 except ProviderError:
                     return
             for key in ("track", "artists", "artist", "album", "duration"):
