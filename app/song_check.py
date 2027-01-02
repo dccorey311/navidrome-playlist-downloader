@@ -29,7 +29,8 @@ from yt_dlp.postprocessor.movefilesafterdownload import MoveFilesAfterDownloadPP
 from yt_dlp.utils import DownloadCancelled, PostProcessingError
 
 from navidrome.providers.base import SourceTrack
-from navidrome.video_search import fits, is_delivered
+from navidrome.providers.youtube import is_delivered
+from navidrome.video_search import fits
 
 log = logging.getLogger('song_check')
 

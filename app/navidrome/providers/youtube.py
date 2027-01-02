@@ -11,7 +11,7 @@ from typing import Any
 
 import yt_dlp
 from feeds import closing_ydl
-from yt_dlp.extractor.youtube import YoutubeMusicSearchURLIE
+from yt_dlp.extractor.youtube import YoutubeIE, YoutubeMusicSearchURLIE
 
 from navidrome.normalize import (
     clean_channel_name,
@@ -58,6 +58,18 @@ _GONE_SIGNS = (
     "deleted",
 )
 
+# All there is to know about a video, without its player's JavaScript (several requests and seconds
+# that only matter for a download). It still asks a player, so a video that can't be played fails.
+# These are the players yt-dlp itself uses where it can't run JavaScript.
+QUICK_LOOK = {
+    "extractor_args": {
+        "youtube": {
+            "player_client": list(getattr(YoutubeIE, "_DEFAULT_JSLESS_CLIENTS", ())),
+            "skip": ["hls", "dash"],
+        }
+    }
+}
+
 Extractor = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 
@@ -68,6 +80,20 @@ class YouTubeRefused(ProviderError):
 def is_refusal(message: str) -> bool:
     message = message.lower()
     return any(sign in message for sign in _REFUSAL_SIGNS)
+
+
+def is_delivered(entry: dict[str, Any]) -> bool:
+    """A label's own track, whose picture is its cover on a wide background."""
+    return str(entry.get("description") or "").startswith("Provided to YouTube by")
+
+
+def has_cover(entry: dict[str, Any]) -> bool:
+    sizes = [
+        (thumb.get("width"), thumb.get("height"))
+        for thumb in entry.get("thumbnails") or []
+        if isinstance(thumb, dict) and thumb.get("width")
+    ]
+    return is_delivered(entry) or not sizes or any(width == height for width, height in sizes)
 
 
 class _QuietLogger:
@@ -184,6 +210,8 @@ class SignedOutExtractor:
     remixes instead, so songs are only ever searched for signed out. Cookies are used for what
     can't be read without them (an age limit), and for a while for everything but that search
     once YouTube has refused. Any other error may pass, so it gets a second try.
+
+    A video gets a quick look first. Only where that doesn't settle it, it is read in full.
     """
 
     REFUSED_FOR_S = 600
@@ -194,6 +222,7 @@ class SignedOutExtractor:
         self._cookiefile = cookiefile
         self._extract = extract
         self._signed_in_until = 0.0
+        self._in_full_until = 0.0
 
     def __call__(self, url: str, extra: dict[str, Any]) -> dict[str, Any]:
         cookiefile = self._cookiefile()
@@ -212,12 +241,20 @@ class SignedOutExtractor:
         return self._extract(url, extra, cookiefile=cookiefile)
 
     def _twice(self, url: str, extra: dict[str, Any]) -> dict[str, Any]:
+        video = url.startswith("https://www.youtube.com/watch")
+        quick = video and time.monotonic() >= self._in_full_until
         try:
-            return self._extract(url, extra)
+            info = self._extract(url, {**extra, **QUICK_LOOK} if quick else extra)
+            # Only the other players list the square cover that some released tracks have.
+            if not quick or not info.get("album") or has_cover(info):
+                return info
         except YouTubeRefused:
-            raise
+            if not quick:
+                raise
+            # It may be this player alone that is refused.
+            self._in_full_until = time.monotonic() + self.REFUSED_FOR_S
         except ProviderError as exc:
-            if exc.needs_login or exc.gone:
+            if not quick and (exc.needs_login or exc.gone):
                 raise
         return self._extract(url, extra)
 
