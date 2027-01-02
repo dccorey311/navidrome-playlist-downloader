@@ -219,6 +219,9 @@ def _exit_reason(exitcode: Optional[int]) -> str:
 # Grace period between SIGINT (lets yt-dlp/ffmpeg finalize the partial file,
 # e.g. when cancelling a livestream) and SIGKILL escalation.
 _CANCEL_GRACE_SECONDS = 15
+# The same when the server stops, for all of them together: Docker allows ten
+# seconds for everything.
+_STOP_GRACE_SECONDS = 3
 
 _LIVE_CHECK_INTERVAL = 60
 _LIVE_MAX_CHECK_INTERVAL = 3600
@@ -2397,9 +2400,16 @@ class DownloadQueue:
         # children) before tearing down the executor, so they aren't orphaned
         # when the server exits. Their queue entries stay persisted and are
         # re-imported/restarted on next startup.
-        for _key, download in list(self.queue.items()):
-            if download.started() and download.running():
-                download.cancel()
+        running = [d for _key, d in self.queue.items() if d.started() and d.running()]
+        for download in running:
+            download.cancel()
+        # cancel() leaves the SIGKILL to the event loop, which ends now. A process
+        # that ignored the SIGINT would keep the server from exiting, and with it
+        # from starting again after the nightly update.
+        deadline = time.monotonic() + _STOP_GRACE_SECONDS
+        for download in running:
+            download.proc.join(max(0, deadline - time.monotonic()))
+            download._kill_if_alive()
         self._download_executor.shutdown(wait=False, cancel_futures=True)
         # Unlike the download executor these are drained, not cancelled: a
         # queued write is the newest state and must reach disk before exit.

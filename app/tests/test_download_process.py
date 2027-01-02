@@ -118,3 +118,23 @@ async def test_a_canceled_process_ends_and_frees_its_place(dq_env, stall_after):
         await asyncio.sleep(0.02)
     assert queue.done.empty() and not download.running()
     queue.close()
+
+
+class IgnoresInterrupt(Hangs):
+    def _signal_group(self, sig):
+        return True if sig == signal.SIGINT else super()._signal_group(sig)
+
+
+async def test_a_process_that_ignores_being_stopped_cannot_keep_the_server_from_ending(dq_env, stall_after):  # noqa: F811
+    queue = _queue(dq_env)
+    await _add(queue, SONGS[:2], IgnoresInterrupt)
+    downloads = [queue.queue.get(url) for url in URLS[:2]]
+    while any(download.info.status != "postprocessing" for download in downloads):
+        await asyncio.sleep(0.02)
+    processes = [download.proc for download in downloads]
+    with patch.object(ytdl, "_STALL_SECONDS", 600), patch.object(ytdl, "_STOP_GRACE_SECONDS", 0.3, create=True):
+        queue.close()
+    # Python waits for these before it exits.
+    for process in processes:
+        process.join(2)
+        assert not process.is_alive()
