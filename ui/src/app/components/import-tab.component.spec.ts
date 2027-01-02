@@ -578,6 +578,29 @@ describe('ImportTabComponent', () => {
     expect(text()).toContain('1 found, 1 unsure, 1 not found.');
   });
 
+  it('keeps what was picked while a search from before was still running', () => {
+    open(
+      {
+        ...MANY, downloads: {}, search: { ...RUNNING, results: RESULTS.slice(0, 2) },
+      } as unknown as { id: string },
+      'review',
+    );
+    http.expectOne('api/playlists').flush({ playlists: [] });
+    vi.advanceTimersByTime(0);
+    http.expectOne('api/import/job1/search').flush(RUNNING);
+    fixture.detectChanges();
+    rows()[2].querySelector<HTMLInputElement>('.video input[type=checkbox]')!.click();
+    rows()[3].querySelectorAll<HTMLInputElement>('.video input[type=radio]')[1].click();
+    fixture.detectChanges();
+    expect(text()).toContain('Download selected (1)');
+    finishSearch();
+    starting('Download selected (1)').click();
+    expect(http.expectOne('api/import/job1/download').request.body).toEqual({
+      songs: [{ index: 3, video_id: 'v3b' }],
+    });
+    expect(rows()[4].textContent).toContain('YouTube only has a live recording.');
+  });
+
   it('goes on following songs that are still being matched', () => {
     open({ ...JOB, rows: undefined, state: 'matching', done: 1 } as unknown as { id: string });
     expect(text()).toContain('Matching 1 / 3 tracks…');

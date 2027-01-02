@@ -91,6 +91,8 @@ function asReviewRow(row: ImportRow, sent: string | undefined, video: VideoMatch
 /** Whether a video is picked that can be downloaded. */
 const hasVideo = (row: ReviewRow) => !!row.video?.choices[row.videoChoice];
 
+const isSame = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
 const watchUrl = (id: string) => `https://www.youtube.com/watch?v=${id}`;
 
 const subtitle = (...parts: string[]) => parts.filter(Boolean).join(' · ');
@@ -503,7 +505,9 @@ export class ImportTabComponent {
           this.rows.update((all) =>
             all.map((row) => {
               const video = results.get(row.index);
-              return video && (!asked || asked.has(row.index)) ? withVideo(row, video) : row;
+              // What was there already may have been picked from since.
+              const isNew = asked?.has(row.index) ?? !isSame(row.video, video);
+              return video && isNew ? withVideo(row, video) : row;
             }),
           );
           this.downloadError.set(search.error ?? '');
