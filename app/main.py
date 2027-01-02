@@ -1011,6 +1011,10 @@ def isAccessLogEnabled():
     else:
         return None
 
+# How long a stop waits for open requests, twice over. Each open page has a socket that only
+# ends with it, and Docker kills the app after 10 seconds: before the last imports are saved.
+SHUTDOWN_TIMEOUT_S = 2
+
 if __name__ == '__main__':
     logging.getLogger().setLevel(parseLogLevel(config.LOGLEVEL) or logging.INFO)
     # An empty HOST binds every interface on both stacks; print the '*' spelling
@@ -1027,8 +1031,10 @@ if __name__ == '__main__':
     if config.HTTPS:
         ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         ssl_context.load_cert_chain(certfile=config.CERTFILE, keyfile=config.KEYFILE)
-        web.run_app(app, host=config.HOST, port=config.PORT, ssl_context=ssl_context, access_log=isAccessLogEnabled())
+        web.run_app(app, host=config.HOST, port=config.PORT, ssl_context=ssl_context, access_log=isAccessLogEnabled(),
+                    shutdown_timeout=SHUTDOWN_TIMEOUT_S)
     else:
-        web.run_app(app, host=config.HOST, port=config.PORT, access_log=isAccessLogEnabled())
+        web.run_app(app, host=config.HOST, port=config.PORT, access_log=isAccessLogEnabled(),
+                    shutdown_timeout=SHUTDOWN_TIMEOUT_S)
     if _RESTART_FOR_UPDATE:
         sys.exit(42)
