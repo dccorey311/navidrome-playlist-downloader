@@ -313,3 +313,13 @@ async def test_an_import_that_is_cancelled_at_once_still_ends(youtube):
         assert (job.state, begun.state) == (JobState.DONE, JobState.ERROR)
         assert (await p.post("check-again")).status == 200
         assert (await p.job())["error"] is None
+
+
+def test_failed_imports_push_out_no_review():
+    store = ImportStore()
+    review = ImportJob(state=JobState.DONE)
+    store.add("alice", review)
+    for _ in range(MAX_PER_USER * 2):
+        store.add("alice", ImportJob(state=JobState.ERROR))
+    assert store.latest("alice") is review
+    assert len(store.of("alice")) == MAX_PER_USER

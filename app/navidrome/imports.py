@@ -42,8 +42,9 @@ class ImportStore:
         jobs = self._users.setdefault(username.casefold(), OrderedDict())
         jobs[job.id] = job
         while len(jobs) > MAX_PER_USER:
-            _, old = jobs.popitem(last=False)
-            old.cancel()
+            # Failed ones first: a few mistyped links must not push out a review.
+            failed = (key for key, old in jobs.items() if old.state is JobState.ERROR)
+            jobs.pop(next(failed, next(iter(jobs)))).cancel()
 
     def of(self, username: str) -> list[ImportJob]:
         """Oldest first."""
