@@ -77,7 +77,11 @@ class ImportStore:
 
     def _signature(self) -> object:
         jobs = [job for _, job in self._finished()]
-        return [(job.id, job.version, job.search and job.search.version) for job in jobs]
+        # With the search's id: each search counts its versions from 0.
+        return [
+            (job.id, job.version, job.search and (job.search.id, job.search.version))
+            for job in jobs
+        ]
 
     async def save(self) -> None:
         """Write what has changed. Raises OSError, after which the next call tries again."""

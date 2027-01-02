@@ -323,3 +323,15 @@ def test_failed_imports_push_out_no_review():
         store.add("alice", ImportJob(state=JobState.ERROR))
     assert store.latest("alice") is review
     assert len(store.of("alice")) == MAX_PER_USER
+
+
+async def test_a_second_short_search_is_saved_too(youtube, tmp_path):
+    state = str(tmp_path / "imports")
+    async with server(youtube, songs(*TITLES[:2]), state) as http:
+        path, headers = await start(http)
+        for row in (0, 1):
+            await http.post(f"{path}/search", json={"rows": [row]}, headers=headers)
+            await searched(http, path)
+            await http.raw.server.app[SERVICES].imports.save()
+        [saved] = ImportStore(state).of("alice")
+        assert set(saved.videos) == {0, 1}
