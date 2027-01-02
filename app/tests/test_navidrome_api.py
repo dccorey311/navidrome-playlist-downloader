@@ -373,3 +373,21 @@ async def test_a_double_click_removes_a_song_once(client: Http, nav: FakeNavidro
     ))
     assert sorted(reply.status for reply in replies) == [200, 409]
     assert nav.playlists[playlist]["songs"] == ["s2", "s3"]
+
+
+async def test_a_playlist_that_cannot_be_made_public_is_said_to_exist(
+    client: Http, nav: FakeNavidrome
+) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("updatePlaylist"):
+            raise httpx.ReadTimeout("too slow", request=request)
+        return nav.handle(request)
+
+    headers = {"X-CSRF-Token": await login(client)}
+    started = await client.post("/api/import", json={"url": SP_URL}, headers=headers)
+    job = (await wait_for_job(client, started.json()["id"]))["id"]
+    client.raw.server.app[SERVICES].subsonic._http._transport = httpx.MockTransport(handle)
+    body = {"name": "Mix", "song_ids": ["s1"], "public": True}
+    reply = await client.post(f"/api/import/{job}/create", json=body, headers=headers)
+    assert [p["name"] for p in nav.playlists.values()] == ["Mix"]
+    assert reply.status == 502 and 'The songs are in "Mix"' in reply.json()["error"]

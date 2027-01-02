@@ -31,6 +31,7 @@ from navidrome.subsonic import (
     ERROR_NOT_FOUND,
     ERROR_WRONG_CREDENTIALS,
     Credentials,
+    NavidromeUnavailable,
     SubsonicClient,
     SubsonicError,
     make_token,
@@ -280,17 +281,23 @@ async def create_from_import(request: web.Request) -> web.Response:
         async with svc.changing(body.append_to):
             playlist = await _owned_playlist(svc, creds, body.append_to)
             await svc.subsonic.update_playlist(creds, body.append_to, add_song_ids=body.song_ids)
-        if body.public:
-            await svc.subsonic.update_playlist(creds, body.append_to, public=True)
         playlist_id, name = body.append_to, str(playlist.get("name") or body.name)
     else:
         created = await svc.subsonic.create_playlist(creds, body.song_ids, name=body.name)
         playlist_id = str(created["id"]) if created and created.get("id") else ""
         if not playlist_id:
             playlist_id = await _find_newest_by_name(svc, creds, body.name)
-        if body.public:
-            await svc.subsonic.update_playlist(creds, playlist_id, public=True)
         name = body.name
+    if body.public:
+        try:
+            await svc.subsonic.update_playlist(creds, playlist_id, public=True)
+        except (NavidromeUnavailable, SubsonicError) as exc:
+            # Without saying that the songs are in, this asks for a second try: twice the songs.
+            raise ApiError(
+                502,
+                f'The songs are in "{name}", but it couldn\'t be made public. '
+                "You can do that in the Playlists tab.",
+            ) from exc
     log.info(
         "%s a playlist with %d songs",
         "Appended to" if body.append_to else "Created",
