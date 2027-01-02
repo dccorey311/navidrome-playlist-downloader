@@ -1,6 +1,6 @@
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
-import { Observable, map, switchMap, takeWhile, timer } from 'rxjs';
+import { Observable, map, repeat, retry, switchMap, takeWhile, throwError, timer } from 'rxjs';
 
 export interface SourceTrack {
   title: string;
@@ -112,6 +112,22 @@ export interface PlaylistDetail extends PlaylistSummary {
 const part = encodeURIComponent;
 export const running = (job: JobProgress) => job.state !== 'done' && job.state !== 'error';
 
+const ASK_MS = 1000;
+/** How often to ask a server that is out of reach: about as long as a restart takes. */
+const ATTEMPTS = 120;
+
+const isOutOfReach = (err: unknown) =>
+  err instanceof HttpErrorResponse && (err.status === 0 || err.status >= 502);
+
+/** The work goes on without the page: a phone that wakes up offline just asks again. */
+const patiently = <T>(request: Observable<T>) =>
+  request.pipe(
+    retry({
+      count: ATTEMPTS,
+      delay: (err) => (isOutOfReach(err) ? timer(ASK_MS) : throwError(() => err)),
+    }),
+  );
+
 /** The API behind the Import playlist and My playlists tabs. */
 @Injectable({ providedIn: 'root' })
 export class NavidromeApi {
@@ -123,11 +139,11 @@ export class NavidromeApi {
 
   /** The review the user left off at, maybe on another device. */
   currentImport() {
-    return this.http.get<{ id: string | null }>('api/import');
+    return patiently(this.http.get<{ id: string | null }>('api/import'));
   }
 
   importJob(id: string) {
-    return this.http.get<ImportJob>(`api/import/${part(id)}`);
+    return patiently(this.http.get<ImportJob>(`api/import/${part(id)}`));
   }
 
   followImport(id: string): Observable<ImportJob> {
@@ -151,7 +167,7 @@ export class NavidromeApi {
   }
 
   search(jobId: string) {
-    return this.http.get<VideoSearch>(`api/import/${part(jobId)}/search`);
+    return patiently(this.http.get<VideoSearch>(`api/import/${part(jobId)}/search`));
   }
 
   followSearch(jobId: string): Observable<JobProgress> {
@@ -194,7 +210,10 @@ export class NavidromeApi {
 
   /** A job's progress until it finishes: as it happens, or by asking when a proxy blocks that. */
   private follow<T extends JobProgress>(path: string): Observable<T> {
-    const poll = timer(0, 1000).pipe(switchMap(() => this.http.get<T>(path)));
+    // One after another: on a slow line an answer can take longer than the pause.
+    const poll = timer(0).pipe(
+      switchMap(() => patiently(this.http.get<T>(path)).pipe(repeat({ delay: ASK_MS }))),
+    );
     const live = new Observable<T>((subscriber) => {
       if (!window.EventSource) {
         return poll.subscribe(subscriber);

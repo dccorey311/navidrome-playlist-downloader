@@ -175,6 +175,49 @@ describe('ImportTabComponent', () => {
     http.expectOne('api/import/job1').flush(JOB);
   });
 
+  const offline = () => new ProgressEvent('error');
+
+  it('goes on with an import when the server was out of reach for a moment', () => {
+    match();
+    vi.advanceTimersByTime(0);
+    http.expectOne('api/import/job1').error(offline());
+    fixture.detectChanges();
+    expect(button('Match').disabled).toBe(true);
+    vi.advanceTimersByTime(1000);
+    http.expectOne('api/import/job1').flush('', { status: 502, statusText: 'Bad Gateway' });
+    vi.advanceTimersByTime(1000);
+    http.expectOne('api/import/job1').flush({ ...JOB, rows: undefined });
+    http.expectOne('api/import/job1').error(offline());
+    vi.advanceTimersByTime(1000);
+    http.expectOne('api/import/job1').flush(JOB);
+    http.expectOne('api/playlists').flush({ playlists: [] });
+    fixture.componentRef.setInput('page', 'review');
+    fixture.detectChanges();
+    expect(rows().length).toBe(3);
+    expect(text()).not.toContain("Can't reach the server");
+  });
+
+  it('gives up on a server that stays away', () => {
+    match();
+    vi.advanceTimersByTime(0);
+    for (let i = 0; i <= 120; i++) {
+      http.match('api/import/job1').forEach((request) => request.error(offline()));
+      vi.advanceTimersByTime(1000);
+    }
+    fixture.detectChanges();
+    expect(text()).toContain("Can't reach the server.");
+    expect(button('Match').disabled).toBe(false);
+  });
+
+  it('waits for an answer that takes longer than a second', () => {
+    match();
+    vi.advanceTimersByTime(0);
+    const slow = http.expectOne('api/import/job1');
+    vi.advanceTimersByTime(5000);
+    expect(slow.cancelled).toBe(false);
+    http.expectNone('api/import/job1');
+  });
+
   it('ticks only certain matches, counts, filters and ticks in bulk', () => {
     review();
     expect(text()).toContain('Only the first songs were read.');
