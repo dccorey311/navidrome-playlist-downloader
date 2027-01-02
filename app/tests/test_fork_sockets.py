@@ -21,35 +21,21 @@ def connection():
         ours.close()
 
 
-def test_the_queue_manager_does_not_hold_connections(connection):
-    browser, ours = connection
-    manager = ytdl._MP_CTX.Manager()
-    try:
-        ours.close()
-        assert browser.recv(1) == b"", "the browser never learns that the connection closed"
-        queue = manager.Queue()
-        queue.put("still works")
-        assert queue.get(timeout=5) == "still works"
-    finally:
-        manager.shutdown()
-
-
 def test_a_running_download_does_not_hold_connections_and_can_report(connection):
     browser, ours = connection
-    manager = ytdl._MP_CTX.Manager()
-    queue = manager.Queue()
+    reports = ytdl._StatusPipe()
 
     def work():
-        queue.put("started")
+        reports.put("started")
         time.sleep(30)
 
     process = ytdl._MP_CTX.Process(target=work)
     process.start()
+    reports.process_started()
     try:
-        assert queue.get(timeout=5) == "started"
+        assert reports.get() == "started"
         ours.close()
         assert browser.recv(1) == b""
     finally:
         process.kill()
         process.join()
-        manager.shutdown()

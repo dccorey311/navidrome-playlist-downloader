@@ -150,12 +150,11 @@ _MP_CTX = (
 def _release_inherited_sockets():
     """Let go of the server's sockets in a process forked from it.
 
-    A fork holds a copy of every open connection, and the queue manager, forked
-    at the first download, lives as long as the server. While a copy exists,
-    closing an idle connection never reaches the browser, which then sends its
-    next request into it and waits forever. The numbers are pointed at /dev/null
-    instead of closed, so that a leftover socket object can't close a file
-    opened later under the same number.
+    A fork holds a copy of every open connection for as long as its download
+    runs. While a copy exists, closing an idle connection never reaches the
+    browser, which then sends its next request into it and waits forever. The
+    numbers are pointed at /dev/null instead of closed, so that a leftover
+    socket object can't close a file opened later under the same number.
     """
     null = os.open(os.devnull, os.O_RDWR)
     try:
@@ -173,6 +172,35 @@ def _release_inherited_sockets():
 if sys.platform.startswith('linux'):
     # At the fork itself: multiprocessing opens connections of its own right after it.
     os.register_at_fork(after_in_child=_release_inherited_sockets)
+
+
+class _StatusPipe:
+    """Brings what a download's process reports to the server.
+
+    One for each run, so nothing is shared that could die and take the later
+    downloads with it, and it ends when the process does, however that happens.
+    """
+
+    def __init__(self):
+        # duplex=True would make sockets, which a fork lets go of.
+        self._reader, self._writer = _MP_CTX.Pipe(duplex=False)
+        # yt-dlp can report from several threads.
+        self._lock = _MP_CTX.Lock()
+
+    def put(self, status):
+        with self._lock:
+            self._writer.send(status)
+
+    def process_started(self):
+        """Close the server's own writing end: while it is open, the pipe has no end."""
+        self._writer.close()
+
+    def get(self):
+        """The next report, or None once the process is gone."""
+        try:
+            return self._reader.recv()
+        except (EOFError, OSError):  # OSError: it was killed while it wrote
+            return None
 
 
 def _exit_reason(exitcode: Optional[int]) -> str:
@@ -870,14 +898,6 @@ WORKING_DIR_NAME = '.downloading'
 
 
 class Download:
-    manager = None
-
-    @classmethod
-    def shutdown_manager(cls):
-        if cls.manager is not None:
-            cls.manager.shutdown()
-            cls.manager = None
-
     def __init__(self, download_dir, temp_dir, quality, format, ytdl_opts, info, allow_private=False, state_dir=None, claims_dir=None):
         self._init_state(info)
         self.download_dir = download_dir
@@ -1191,7 +1211,8 @@ class Download:
                 return
             # What the dead process left behind would block or corrupt the next.
             self.proc.close()
-            self.proc = self.loop = self.notifier = self.status_task = self._executor = None
+            self.proc = self.status_queue = None
+            self.loop = self.notifier = self.status_task = self._executor = None
             self.info.percent = self.info.speed = self.info.eta = None
             self._remove_working_dir()
             if self.claims is not None:
@@ -1199,11 +1220,10 @@ class Download:
 
     async def _run_process(self, notifier, executor):
         log.info(f"Preparing download for: {self.info.title}")
-        if Download.manager is None:
-            Download.manager = _MP_CTX.Manager()
-        self.status_queue = Download.manager.Queue()
+        self.status_queue = _StatusPipe()
         self.proc = _MP_CTX.Process(target=self._download)
         self.proc.start()
+        self.status_queue.process_started()
         self.loop = asyncio.get_running_loop()
         self.notifier = notifier
         self._executor = executor
@@ -1211,11 +1231,8 @@ class Download:
         await self.notifier.updated(self.info)
         self.status_task = asyncio.create_task(self.update_status())
         await self.loop.run_in_executor(self._executor, self.proc.join)
-        # Signal update_status to stop and wait for it to finish
-        # so that all status updates (including MoveFiles with correct
+        # Wait until all status updates (including MoveFiles with correct
         # file size) are processed before _post_download_cleanup runs.
-        if self.status_queue is not None:
-            self.status_queue.put(None)
         await self.status_task
 
     def _signal_group(self, sig):
@@ -1263,8 +1280,6 @@ class Download:
             else:
                 self._kill_if_alive()
         self.canceled = True
-        if self.status_queue is not None:
-            self.status_queue.put(None)
 
     def close(self):
         log.info(f"Closing download process for: {self.info.title}")

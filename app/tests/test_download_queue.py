@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import multiprocessing
 import os
-import queue
 import re
 import socket
 import tempfile
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1605,12 +1606,12 @@ class _Processes:
         self.runs = list(runs)
         self.started = 0
 
-    def Manager(self):
-        return self
+    def Pipe(self, duplex):
+        reader, self.reports = multiprocessing.Pipe(duplex=duplex)
+        return reader, self.reports
 
-    def Queue(self):
-        self.reports = queue.Queue()
-        return self.reports
+    def Lock(self):
+        return threading.Lock()
 
     def Process(self, target):
         return self
@@ -1619,7 +1620,7 @@ class _Processes:
         self.started += 1
         reports, self.exitcode = self.runs.pop(0)
         for report in reports:
-            self.reports.put(report)
+            self.reports.send(report)
 
     def join(self, timeout=None):
         pass
@@ -1652,7 +1653,7 @@ async def test_a_process_that_dies_silently_is_tried_once_more(dq_env, runs, tri
     download = _make_download(dq_env, status="queued")
     await dq.queue.put(download)
     processes = _Processes(*runs)
-    with patch.object(ytdl, "_MP_CTX", processes), patch.object(Download, "manager", None):
+    with patch.object(ytdl, "_MP_CTX", processes):
         await dq._DownloadQueue__start_download(download)
     info = dq.done.get(download.info.url).info
     assert (processes.started, info.status) == (tries, status)
