@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Any
+from weakref import WeakValueDictionary
 
 from aiohttp import web
 from pydantic import BaseModel, Field, StringConstraints
@@ -61,6 +63,11 @@ class Services:
     queue: QueueSongs
     turn: ImportTurn
     imports: ImportStore
+    _changing: WeakValueDictionary[str, asyncio.Lock] = field(default_factory=WeakValueDictionary)
+
+    def changing(self, playlist_id: str) -> asyncio.Lock:
+        """Held from reading a playlist until it is changed: songs are removed by position."""
+        return self._changing.setdefault(playlist_id, asyncio.Lock())
 
 
 SERVICES = web.AppKey("services", Services)
@@ -270,8 +277,9 @@ async def create_from_import(request: web.Request) -> web.Response:
 
     creds = session.creds
     if body.append_to:
-        playlist = await _owned_playlist(svc, creds, body.append_to)
-        await svc.subsonic.update_playlist(creds, body.append_to, add_song_ids=body.song_ids)
+        async with svc.changing(body.append_to):
+            playlist = await _owned_playlist(svc, creds, body.append_to)
+            await svc.subsonic.update_playlist(creds, body.append_to, add_song_ids=body.song_ids)
         if body.public:
             await svc.subsonic.update_playlist(creds, body.append_to, public=True)
         playlist_id, name = body.append_to, str(playlist.get("name") or body.name)
@@ -513,13 +521,14 @@ def _entry_ids(playlist: dict[str, Any]) -> list[str]:
 async def remove_tracks(request: web.Request) -> web.Response:
     svc, session = request.app[SERVICES], request[SESSION]
     body = await _body(request, RemoveBody)
-    playlist = await _requested_playlist(request)
-    playlist_id, current = str(playlist["id"]), _entry_ids(playlist)
-    for ref in body.entries:
-        if ref.index >= len(current) or current[ref.index] != ref.id:
-            raise ApiError(409, "The playlist changed meanwhile. Reload and try again.")
     indexes = sorted({ref.index for ref in body.entries})
-    await svc.subsonic.update_playlist(session.creds, playlist_id, remove_indexes=indexes)
+    async with svc.changing(_path_id(request, "playlist_id")):
+        playlist = await _requested_playlist(request)
+        playlist_id, current = str(playlist["id"]), _entry_ids(playlist)
+        for ref in body.entries:
+            if ref.index >= len(current) or current[ref.index] != ref.id:
+                raise ApiError(409, "The playlist changed meanwhile. Reload and try again.")
+        await svc.subsonic.update_playlist(session.creds, playlist_id, remove_indexes=indexes)
     return web.json_response({"removed": len(indexes)})
 
 
@@ -530,12 +539,13 @@ class ReorderBody(BaseModel):
 async def reorder_tracks(request: web.Request) -> web.Response:
     svc, session = request.app[SERVICES], request[SESSION]
     body = await _body(request, ReorderBody)
-    playlist = await _requested_playlist(request)
-    playlist_id, current = str(playlist["id"]), _entry_ids(playlist)
-    if sorted(current) != sorted(body.song_ids):
-        raise ApiError(409, "The playlist changed meanwhile. Reload and try again.")
-    # Navidrome's createPlaylist with playlistId replaces the song list in the given order.
-    await svc.subsonic.create_playlist(session.creds, body.song_ids, playlist_id=playlist_id)
+    async with svc.changing(_path_id(request, "playlist_id")):
+        playlist = await _requested_playlist(request)
+        playlist_id, current = str(playlist["id"]), _entry_ids(playlist)
+        if sorted(current) != sorted(body.song_ids):
+            raise ApiError(409, "The playlist changed meanwhile. Reload and try again.")
+        # Navidrome's createPlaylist with playlistId replaces the song list in the given order.
+        await svc.subsonic.create_playlist(session.creds, body.song_ids, playlist_id=playlist_id)
     return web.json_response({"ok": True})
 
 

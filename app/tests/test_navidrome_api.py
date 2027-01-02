@@ -9,10 +9,12 @@ from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from navidrome.api import SERVICES
 from navidrome.config import Settings
 from navidrome.providers.base import Provider, SourcePlaylist, SourceTrack
 from navidrome.security import login_guard
@@ -354,3 +356,20 @@ async def test_imports_are_private_to_the_session(client: Http) -> None:
     assert (await client.get(f"/api/import/{job_id}/events")).status == 404
     body = {"name": "x", "song_ids": ["s1"]}
     assert (await client.post(f"/api/import/{job_id}/create", json=body, headers=h)).status == 404
+
+
+async def test_a_double_click_removes_a_song_once(client: Http, nav: FakeNavidrome) -> None:
+    async def slowly(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.02)
+        return nav.handle(request)
+
+    playlist = nav.add_playlist("alice", "Mix", ["s1", "s2", "s3"])
+    headers = {"X-CSRF-Token": await login(client)}
+    client.raw.server.app[SERVICES].subsonic._http._transport = httpx.MockTransport(slowly)
+    first = {"entries": [{"index": 0, "id": "s1"}]}
+    replies = await asyncio.gather(*(
+        client.post(f"/api/playlists/{playlist}/remove", json=first, headers=headers)
+        for _ in range(2)
+    ))
+    assert sorted(reply.status for reply in replies) == [200, 409]
+    assert nav.playlists[playlist]["songs"] == ["s2", "s3"]
