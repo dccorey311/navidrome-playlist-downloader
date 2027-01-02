@@ -1582,7 +1582,7 @@ class DownloadQueue:
             thread_name_prefix="dl",
         )
         self.done.load()
-        self._held_noted = set()  # files in .held that were looked at
+        self._held_noted = set()  # (file in .held, when): what was looked at
         # File names claimed by running downloads; empty at every start.
         self._claims_dir = tempfile.mkdtemp(prefix='playlist-downloader-names-')
         shutil.rmtree(os.path.join(self.config.TEMP_DIR, WORKING_DIR_NAME), ignore_errors=True)
@@ -1656,9 +1656,9 @@ class DownloadQueue:
         """Turn finished downloads that beets' script held back into failed ones, with its reason."""
         songs = await asyncio.get_running_loop().run_in_executor(None, held_songs, self.config.DOWNLOAD_DIR)
         for song in songs:
-            if song.kept_as in self._held_noted:
+            if (song.kept_as, song.time) in self._held_noted:
                 continue
-            self._held_noted.add(song.kept_as)
+            self._held_noted.add((song.kept_as, song.time))
             of_name = [d for _, d in self.done.items()
                        if d.info.status == 'finished' and d.info.filename == song.file
                        and d.info.timestamp < song.time * 1e9]
