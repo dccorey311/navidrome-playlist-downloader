@@ -7,7 +7,7 @@ import dataclasses
 import pytest
 
 from download_options import DownloadOptions
-from ytdl import DownloadInfo
+from download_info import DownloadInfo
 
 
 def test_repr_leaves_out_secrets():

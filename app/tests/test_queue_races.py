@@ -7,10 +7,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-import ytdl
+import persistent_queue
 from tests.test_download_queue import dq_env  # noqa: F401
 from tests.test_queue_nothing_lost import SONGS, START, URLS, _queue
-from ytdl import Download, DownloadQueue
+from download_process import Download
+from ytdl import DownloadQueue
 
 EXTRACT = "_DownloadQueue__extract_info"
 
@@ -85,7 +86,7 @@ async def test_the_server_starts_although_the_disk_is_full(dq_env):  # noqa: F81
     with patch.object(DownloadQueue, START, new=AsyncMock()):
         await first.add_songs(SONGS[:5])
         await first.done.put_all(first.queue.dict.values())
-    with patch("ytdl.AtomicJsonStore.save", side_effect=OSError("full")):
+    with patch("persistent_queue.AtomicJsonStore.save", side_effect=OSError("full")):
         assert len(_queue(dq_env).done.dict) == 5
 
 
@@ -95,7 +96,7 @@ async def test_songs_saved_in_the_queue_start_although_the_disk_is_full(dq_env):
         await first.add_songs(SONGS[:5])
         await asyncio.sleep(0)
         started.reset_mock()
-        with patch("ytdl.AtomicJsonStore.save", side_effect=OSError("full")):
+        with patch("persistent_queue.AtomicJsonStore.save", side_effect=OSError("full")):
             second = _queue(dq_env)
             await second._DownloadQueue__import_queue()
         await asyncio.sleep(0)
@@ -106,7 +107,7 @@ async def test_songs_can_be_canceled_when_the_disk_is_full(dq_env):  # noqa: F81
     queue = _queue(dq_env)
     with patch.object(DownloadQueue, START, new=AsyncMock()):
         await queue.add_songs(SONGS[:3])
-        with patch("ytdl.AtomicJsonStore.save", side_effect=OSError("full")):
+        with patch("persistent_queue.AtomicJsonStore.save", side_effect=OSError("full")):
             await queue.cancel(URLS[:3])
     assert queue.queue.empty()
     assert queue.notifier.canceled.await_count == 3
@@ -131,8 +132,8 @@ async def test_clearing_and_asking_again_for_many_songs_writes_the_list_once(dq_
         await queue.add_songs(SONGS)
         await queue.done.put_all([queue.queue.get(url) for url in URLS])
         queue.queue.dict.clear()
-        real = ytdl.AtomicJsonStore.save
-        with patch("ytdl.AtomicJsonStore.save", autospec=True, side_effect=real) as save:
+        real = persistent_queue.AtomicJsonStore.save
+        with patch("persistent_queue.AtomicJsonStore.save", autospec=True, side_effect=real) as save:
             await queue.add_songs(SONGS[:20])
             assert save.call_count == 2  # the queue, and the finished list
             await queue.clear(URLS)

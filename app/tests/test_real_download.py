@@ -23,7 +23,8 @@ import pytest
 from yt_dlp.extractor.common import InfoExtractor
 
 from naming import NameClaims
-from ytdl import Download, DownloadQueue
+from download_process import Download
+from ytdl import DownloadQueue
 
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux") or not shutil.which("ffmpeg") or not shutil.which("ffprobe"),

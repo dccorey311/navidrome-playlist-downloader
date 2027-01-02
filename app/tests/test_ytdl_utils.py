@@ -24,21 +24,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from yt_dlp.postprocessor.common import PostProcessor
 
+import download_process
+import download_info
+import ydl_loggers
 import ytdl
 from state_store import to_json_compatible
 from naming import SongNamePreProcessor
 from song_check import SongCheckPP, SongGatePP, SquareCoverPP
-from ytdl import (
-    Download,
-    DownloadInfo,
-    MusicMetadataPreProcessor,
-    _compact_persisted_entry,
-    _join_prefix,
-    _pot_provider_urls,
-    _AlbumArtistPostProcessor,
-    _sanitize_entry,
-    _short_title_for_failed_url,
-)
+from download_process import Download, _AlbumArtistPostProcessor
+from download_info import DownloadInfo, _compact_persisted_entry, _join_prefix, _sanitize_entry
+from feeds import _pot_provider_urls
+from music_metadata import MusicMetadataPreProcessor
+from ytdl import _short_title_for_failed_url
 
 class JoinPrefixTests(unittest.TestCase):
     def test_dot_separates_a_prefix_without_its_own_separator(self):
@@ -168,7 +165,7 @@ class AlbumArtistRegistrationTests(unittest.TestCase):
         download.info.download_type = 'audio'
         fake_ydl = MagicMock()
 
-        with patch('ytdl._ConfinedYoutubeDL', return_value=fake_ydl):
+        with patch('download_process._ConfinedYoutubeDL', return_value=fake_ydl):
             result = download._make_youtube_dl({'quiet': True})
 
         self.assertIs(result, fake_ydl)
@@ -189,7 +186,7 @@ class AlbumArtistRegistrationTests(unittest.TestCase):
         download = _make_test_download()
         fake_ydl = MagicMock()
 
-        with patch('ytdl._ConfinedYoutubeDL', return_value=fake_ydl):
+        with patch('download_process._ConfinedYoutubeDL', return_value=fake_ydl):
             download._make_youtube_dl({'quiet': True})
 
         fake_ydl.add_post_processor.assert_not_called()
@@ -208,7 +205,7 @@ class ConfinedYoutubeDLTests(unittest.TestCase):
         self.base = os.path.realpath(tempfile.mkdtemp())
 
     def _prepared_path(self, resolved, roots=None, state_dir=None):
-        ydl = ytdl._ConfinedYoutubeDL.__new__(ytdl._ConfinedYoutubeDL)
+        ydl = download_process._ConfinedYoutubeDL.__new__(download_process._ConfinedYoutubeDL)
         ydl._allowed_roots = [self.base] if roots is None else roots
         ydl._state_dir = state_dir
         with patch.object(
@@ -384,7 +381,7 @@ class ReusedSourceFileTests(unittest.TestCase):
     transfer and ffmpeg replaced."""
 
     def _extract_audio(self, home, temp):
-        ydl = ytdl._ConfinedYoutubeDL(
+        ydl = download_process._ConfinedYoutubeDL(
             {
                 "quiet": True,
                 "format": "best",
@@ -455,7 +452,7 @@ def _make_test_download() -> Download:
 
 class DownloadLoggerTests(unittest.TestCase):
     def test_routes_messages_and_retains_only_non_empty_warnings(self):
-        logger = ytdl._DownloadYtdlLogger()
+        logger = ydl_loggers._DownloadYtdlLogger()
 
         with self.assertLogs('ytdl', level='DEBUG') as logs:
             logger.debug('debug detail')
@@ -469,8 +466,8 @@ class DownloadLoggerTests(unittest.TestCase):
         self.assertIn('ERROR:ytdl:error detail', logs.output)
 
     def test_retains_only_the_last_distinct_warnings(self):
-        logger = ytdl._DownloadYtdlLogger()
-        cap = ytdl._MAX_RETAINED_WARNINGS
+        logger = ydl_loggers._DownloadYtdlLogger()
+        cap = ydl_loggers._MAX_RETAINED_WARNINGS
 
         with self.assertLogs('ytdl', level='WARNING') as logs:
             for index in range(cap + 3):
@@ -484,7 +481,7 @@ class DownloadLoggerTests(unittest.TestCase):
         self.assertEqual(len(logs.output), cap + 3)
 
     def test_repeated_warning_is_retained_once(self):
-        logger = ytdl._DownloadYtdlLogger()
+        logger = ydl_loggers._DownloadYtdlLogger()
 
         with self.assertLogs('ytdl', level='WARNING'):
             logger.warning('Requested format is not available')
@@ -497,7 +494,7 @@ class DownloadLoggerTests(unittest.TestCase):
         )
 
     def test_failure_message_puts_the_error_last(self):
-        logger = ytdl._DownloadYtdlLogger()
+        logger = ydl_loggers._DownloadYtdlLogger()
 
         with self.assertLogs('ytdl', level='WARNING'):
             logger.warning('Only images are available for download')
@@ -509,7 +506,7 @@ class DownloadLoggerTests(unittest.TestCase):
         )
 
     def test_failure_message_skips_a_last_warning_that_repeats_the_error(self):
-        logger = ytdl._DownloadYtdlLogger()
+        logger = ydl_loggers._DownloadYtdlLogger()
 
         with self.assertLogs('ytdl', level='WARNING'):
             logger.warning('Video unavailable')
@@ -523,7 +520,7 @@ class DownloadLoggerTests(unittest.TestCase):
         )
 
     def test_failure_message_without_warnings_is_the_error_alone(self):
-        logger = ytdl._DownloadYtdlLogger()
+        logger = ydl_loggers._DownloadYtdlLogger()
 
         self.assertEqual(logger.failure_message('ERROR: boom'), 'ERROR: boom')
 
@@ -549,8 +546,8 @@ class DownloadResultTests(unittest.TestCase):
             return FakeYoutubeDL()
 
         with patch.object(download, '_make_youtube_dl', side_effect=make_youtube_dl), \
-             patch('ytdl.install_socket_guard'), \
-             patch('ytdl.os.setpgrp'):
+             patch('download_process.install_socket_guard'), \
+             patch('download_process.os.setpgrp'):
             download._download()
 
         return statuses, captured_params
@@ -568,7 +565,7 @@ class DownloadResultTests(unittest.TestCase):
             statuses[-1],
             {'status': 'error', 'msg': '\n'.join(warnings)},
         )
-        self.assertIs(params['logger'].__class__, ytdl._DownloadYtdlLogger)
+        self.assertIs(params['logger'].__class__, ydl_loggers._DownloadYtdlLogger)
         for warning in warnings:
             self.assertTrue(any(warning in entry for entry in logs.output))
 
@@ -639,7 +636,7 @@ class DownloadResultTests(unittest.TestCase):
         )
 
     def test_youtube_dl_error_message_is_bounded(self):
-        cap = ytdl._MAX_RETAINED_WARNINGS
+        cap = ydl_loggers._MAX_RETAINED_WARNINGS
         statuses, _ = self._run_download(
             warnings=[f'fragment {index} not found' for index in range(cap + 4)],
             error=ytdl.yt_dlp.utils.YoutubeDLError('ERROR: giving up'),
@@ -652,7 +649,7 @@ class DownloadResultTests(unittest.TestCase):
         )
 
     def test_nonzero_result_message_is_bounded(self):
-        cap = ytdl._MAX_RETAINED_WARNINGS
+        cap = ydl_loggers._MAX_RETAINED_WARNINGS
         statuses, _ = self._run_download(
             result=1,
             warnings=[f'fragment {index} not found' for index in range(cap + 4)],
@@ -670,7 +667,7 @@ def _capture_ytdl_params(download: Download) -> dict:
     fake_ydl.download.return_value = 0
     download.status_queue = types.SimpleNamespace(put=lambda _: None)
 
-    with patch('ytdl.install_socket_guard'), \
+    with patch('download_process.install_socket_guard'), \
             patch.object(Download, '_make_youtube_dl', return_value=fake_ydl) as make:
         download._download()
 
@@ -755,7 +752,7 @@ class CancelSignalTests(unittest.TestCase):
         # What loop.add_signal_handler(SIGINT, ...) leaves in the parent.
         previous = signal.signal(signal.SIGINT, lambda *_: None)
         try:
-            with patch('ytdl.install_socket_guard'), \
+            with patch('download_process.install_socket_guard'), \
                     patch.object(Download, '_make_youtube_dl', return_value=SlowYdl()):
                 proc = multiprocessing.get_context('fork').Process(target=download._download)
                 # Earlier tests leave executor threads behind; MeTube also forks
@@ -788,7 +785,7 @@ class ProgressThrottleTests(unittest.TestCase):
         dl.status_queue = types.SimpleNamespace(put=forwarded.append)
         hook = dl._make_progress_hook()
 
-        with patch("ytdl.time.monotonic", side_effect=[100.0, 100.1, 100.6, 100.7]):
+        with patch("download_process.time.monotonic", side_effect=[100.0, 100.1, 100.6, 100.7]):
             hook({"status": "downloading", "downloaded_bytes": 1})
             hook({"status": "downloading", "downloaded_bytes": 2})
             hook({"status": "downloading", "downloaded_bytes": 3})
@@ -803,7 +800,7 @@ class ProgressThrottleTests(unittest.TestCase):
         dl.status_queue = types.SimpleNamespace(put=forwarded.append)
         hook = dl._make_progress_hook()
 
-        with patch("ytdl.time.monotonic", side_effect=[200.0, 200.1]):
+        with patch("download_process.time.monotonic", side_effect=[200.0, 200.1]):
             hook({"status": "downloading"})
             hook({"status": "finished"})
             hook({"status": "downloading"})
@@ -878,7 +875,7 @@ class PostprocessorHookTests(unittest.TestCase):
 class CancelProcessGroupTests(unittest.TestCase):
     # cancel() now sends SIGINT first (so yt-dlp/ffmpeg can finalize the
     # partial file) and schedules a SIGKILL escalation via the event loop
-    # after ytdl._CANCEL_GRACE_SECONDS, instead of SIGKILLing immediately.
+    # after download_process._CANCEL_GRACE_SECONDS, instead of SIGKILLing immediately.
 
     def test_cancel_sends_sigint_to_group_and_schedules_sigkill_escalation(self):
         # Child successfully ran os.setpgrp(): its pgid equals its own pid.
@@ -888,13 +885,13 @@ class CancelProcessGroupTests(unittest.TestCase):
         dl.loop = MagicMock()
 
         with patch.object(Download, "running", return_value=True), \
-             patch("ytdl.os.getpgid", return_value=4321) as mock_getpgid, \
-             patch("ytdl.os.killpg") as mock_killpg:
+             patch("download_process.os.getpgid", return_value=4321) as mock_getpgid, \
+             patch("download_process.os.killpg") as mock_killpg:
             dl.cancel()
 
         mock_getpgid.assert_called_once_with(4321)
         mock_killpg.assert_called_once_with(4321, signal.SIGINT)
-        dl.loop.call_later.assert_called_once_with(ytdl._CANCEL_GRACE_SECONDS, dl._kill_if_alive)
+        dl.loop.call_later.assert_called_once_with(download_process._CANCEL_GRACE_SECONDS, dl._kill_if_alive)
         self.assertTrue(dl.canceled)
 
     def test_cancel_does_not_killpg_parent_group_signals_child_only(self):
@@ -907,14 +904,14 @@ class CancelProcessGroupTests(unittest.TestCase):
         dl.loop = MagicMock()
 
         with patch.object(Download, "running", return_value=True), \
-             patch("ytdl.os.getpgid", return_value=999), \
-             patch("ytdl.os.killpg") as mock_killpg, \
-             patch("ytdl.os.kill") as mock_kill:
+             patch("download_process.os.getpgid", return_value=999), \
+             patch("download_process.os.killpg") as mock_killpg, \
+             patch("download_process.os.kill") as mock_kill:
             dl.cancel()
 
         mock_killpg.assert_not_called()
         mock_kill.assert_called_once_with(4321, signal.SIGINT)
-        dl.loop.call_later.assert_called_once_with(ytdl._CANCEL_GRACE_SECONDS, dl._kill_if_alive)
+        dl.loop.call_later.assert_called_once_with(download_process._CANCEL_GRACE_SECONDS, dl._kill_if_alive)
         self.assertTrue(dl.canceled)
 
     def test_cancel_falls_back_to_pid_signal_when_getpgid_unavailable(self):
@@ -924,12 +921,12 @@ class CancelProcessGroupTests(unittest.TestCase):
         dl.loop = MagicMock()
 
         with patch.object(Download, "running", return_value=True), \
-             patch("ytdl.os.getpgid", side_effect=OSError("no such process")), \
-             patch("ytdl.os.kill") as mock_kill:
+             patch("download_process.os.getpgid", side_effect=OSError("no such process")), \
+             patch("download_process.os.kill") as mock_kill:
             dl.cancel()
 
         mock_kill.assert_called_once_with(4321, signal.SIGINT)
-        dl.loop.call_later.assert_called_once_with(ytdl._CANCEL_GRACE_SECONDS, dl._kill_if_alive)
+        dl.loop.call_later.assert_called_once_with(download_process._CANCEL_GRACE_SECONDS, dl._kill_if_alive)
         self.assertTrue(dl.canceled)
 
     def test_cancel_kills_immediately_when_signal_delivery_fails(self):
@@ -942,8 +939,8 @@ class CancelProcessGroupTests(unittest.TestCase):
         dl.loop = MagicMock()
 
         with patch.object(Download, "running", return_value=True), \
-             patch("ytdl.os.getpgid", side_effect=OSError("no such process")), \
-             patch("ytdl.os.kill", side_effect=ProcessLookupError()):
+             patch("download_process.os.getpgid", side_effect=OSError("no such process")), \
+             patch("download_process.os.kill", side_effect=ProcessLookupError()):
             dl.cancel()
 
         dl.loop.call_later.assert_not_called()
@@ -960,8 +957,8 @@ class CancelProcessGroupTests(unittest.TestCase):
         self.assertIsNone(dl.loop)
 
         with patch.object(Download, "running", side_effect=[True, True]), \
-             patch("ytdl.os.getpgid", return_value=4321), \
-             patch("ytdl.os.killpg") as mock_killpg:
+             patch("download_process.os.getpgid", return_value=4321), \
+             patch("download_process.os.killpg") as mock_killpg:
             dl.cancel()
 
         # First SIGINT, then _kill_if_alive() ran inline and sent SIGKILL.
@@ -978,8 +975,8 @@ class KillIfAliveTests(unittest.TestCase):
         dl.proc = types.SimpleNamespace(pid=4321)
 
         with patch.object(Download, "running", return_value=True), \
-             patch("ytdl.os.getpgid", return_value=4321), \
-             patch("ytdl.os.killpg") as mock_killpg:
+             patch("download_process.os.getpgid", return_value=4321), \
+             patch("download_process.os.killpg") as mock_killpg:
             dl._kill_if_alive()
 
         mock_killpg.assert_called_once_with(4321, signal.SIGKILL)
@@ -989,8 +986,8 @@ class KillIfAliveTests(unittest.TestCase):
         dl.proc = types.SimpleNamespace(pid=4321)
 
         with patch.object(Download, "running", return_value=False), \
-             patch("ytdl.os.killpg") as mock_killpg, \
-             patch("ytdl.os.kill") as mock_kill:
+             patch("download_process.os.killpg") as mock_killpg, \
+             patch("download_process.os.kill") as mock_kill:
             dl._kill_if_alive()
 
         mock_killpg.assert_not_called()
@@ -1231,7 +1228,7 @@ class UpdateStatusFileStatTests(unittest.IsolatedAsyncioTestCase):
             return False
 
         try:
-            with patch("ytdl.os.path.exists", side_effect=record_exists):
+            with patch("download_process.os.path.exists", side_effect=record_exists):
                 await download.update_status()
         finally:
             download._executor.shutdown(wait=True)
@@ -1362,14 +1359,14 @@ class DownloadDurationTests(unittest.TestCase):
 
     def test_duration_is_persisted_and_restored(self):
         info = _make_duration_info(entry={"duration": 42})
-        restored = ytdl._download_info_from_record(
-            ytdl._download_info_to_record(info, include_entry=True))
+        restored = download_info._download_info_from_record(
+            download_info._download_info_to_record(info, include_entry=True))
         self.assertEqual(restored.duration, 42.0)
 
     def test_records_from_before_the_field_load_without_a_duration(self):
-        record = ytdl._download_info_to_record(_make_duration_info(), include_entry=False)
+        record = download_info._download_info_to_record(_make_duration_info(), include_entry=False)
         record.pop("duration", None)
-        self.assertIsNone(ytdl._download_info_from_record(record).duration)
+        self.assertIsNone(download_info._download_info_from_record(record).duration)
 
     def test_move_files_reports_the_duration_from_the_info_dict(self):
         dl = _make_test_download()

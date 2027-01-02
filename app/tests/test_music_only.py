@@ -12,7 +12,9 @@ import pytest
 import main
 from download_options import DownloadOptions
 from naming import OUTPUT_TEMPLATE
-from ytdl import WORKING_DIR_NAME, Download, DownloadInfo, DownloadQueue
+from download_process import Download, WORKING_DIR_NAME
+from download_info import DownloadInfo
+from ytdl import DownloadQueue
 
 URL = "https://example.com/watch?v=1"
 
@@ -87,9 +89,9 @@ def yt_dlp_params(download):
         return MagicMock(download=MagicMock(return_value=0))
 
     download.status_queue = MagicMock()
-    with patch.object(download, "_make_youtube_dl", side_effect=fake), patch("ytdl.install_socket_guard"), \
-            patch("ytdl.os.setpgrp", create=True), patch("ytdl.signal.signal"), \
-            patch("ytdl.signal.set_wakeup_fd"):
+    with patch.object(download, "_make_youtube_dl", side_effect=fake), patch("download_process.install_socket_guard"), \
+            patch("download_process.os.setpgrp", create=True), patch("download_process.signal.signal"), \
+            patch("download_process.signal.set_wakeup_fd"):
         download._download()
     download.status_queue = None
     return seen
@@ -283,4 +285,4 @@ def test_nothing_about_subscriptions_is_left():
     for source in Path(main.__file__).parent.glob("*.py"):
         text = source.read_text(encoding="utf-8")
         assert "import subscriptions" not in text and "from subscriptions" not in text
-        assert "'subscription" not in text or source.name == "ytdl.py"  # the protected state file name
+        assert "'subscription" not in text or source.name == "confined_ydl.py"  # the protected state file name

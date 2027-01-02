@@ -47,6 +47,11 @@ Navidrome playlist importer. One aiohttp server, one Angular page, one login.
 ## Layout
 
 - `app/main.py`, `app/ytdl.py`: server and download queue, from MeTube, in MeTube's style.
+- `app/download_process.py`, `app/download_info.py`, `app/persistent_queue.py`, `app/confined_ydl.py`,
+  `app/ydl_loggers.py`: split from MeTube's `ytdl.py`. A download and the process it runs in, what
+  is known about it, the saved lists, where yt-dlp may write, what yt-dlp said. Put a change that
+  MeTube makes to its `ytdl.py` in the matching one. `ytdl.py` must keep importing `DownloadInfo`:
+  the oldest saved lists look for it there.
 - `app/song_check.py`, `app/held_songs.py`, `app/cookie_file.py`: the check of a finished song, the
   reasons from beets' side, the check of uploaded cookies.
 - `beets/`: the sorting script for the beets container. Not part of the image.

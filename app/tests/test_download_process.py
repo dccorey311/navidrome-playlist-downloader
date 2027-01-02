@@ -11,11 +11,12 @@ from unittest.mock import patch
 
 import pytest
 
+import download_process
 import ytdl
 from naming import NameClaims
 from tests.test_download_queue import dq_env  # noqa: F401
 from tests.test_queue_nothing_lost import SONGS, URLS, _queue
-from ytdl import Download
+from download_process import Download
 
 
 class Works(Download):
@@ -56,7 +57,7 @@ class WaitsForAnother(Works):
 @pytest.fixture
 def stall_after():
     """Silence counts as a hang after this many seconds: more than a process needs to start."""
-    with patch.object(ytdl, "_STALL_SECONDS", 3), patch.object(signal, "SIGKILL", 9, create=True):
+    with patch.object(download_process, "_STALL_SECONDS", 3), patch.object(signal, "SIGKILL", 9, create=True):
         yield
     for process in multiprocessing.active_children():
         process.kill()
@@ -132,7 +133,7 @@ async def test_a_process_that_ignores_being_stopped_cannot_keep_the_server_from_
     while any(download.info.status != "postprocessing" for download in downloads):
         await asyncio.sleep(0.02)
     processes = [download.proc for download in downloads]
-    with patch.object(ytdl, "_STALL_SECONDS", 600), patch.object(ytdl, "_STOP_GRACE_SECONDS", 0.3, create=True):
+    with patch.object(download_process, "_STALL_SECONDS", 600), patch.object(ytdl, "_STOP_GRACE_SECONDS", 0.3, create=True):
         queue.close()
     # Python waits for these before it exits.
     for process in processes:

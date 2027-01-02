@@ -19,15 +19,12 @@ import time
 import yt_dlp
 
 import feeds
+import download_process
 import ytdl
 from download_options import DownloadOptions
-from ytdl import (
-    Download,
-    DownloadInfo,
-    DownloadQueue,
-    _download_info_from_record,
-    _download_info_to_record,
-)
+from download_process import Download
+from download_info import DownloadInfo, _download_info_from_record, _download_info_to_record
+from ytdl import DownloadQueue
 
 
 @pytest.fixture
@@ -123,7 +120,6 @@ async def test_add_single_video_goes_to_pending_when_auto_start_false(dq_env):
 async def test_add_unsupported_url_recorded_as_failed_entry(dq_env):
     """An unsupported/unextractable URL must show up as a red-cross entry in the
     done list, not just a transient toast and a server log line."""
-    import ytdl
 
     notifier = AsyncMock()
     url = "https://example.com/not-a-video"
@@ -613,8 +609,8 @@ async def test_add_entry_reports_unusable_folder_instead_of_succeeding(dq_env):
 
 def _run_in_process(download):
     download.status_queue = MagicMock()
-    with patch("ytdl.os.setpgrp", create=True), patch("ytdl.signal.set_wakeup_fd"), \
-            patch("ytdl.signal.signal"):
+    with patch("download_process.os.setpgrp", create=True), patch("download_process.signal.set_wakeup_fd"), \
+            patch("download_process.signal.signal"):
         download._download()
 
 
@@ -1125,7 +1121,6 @@ async def test_import_scheduled_re_registers_monitor(dq_env):
 @pytest.mark.asyncio
 async def test_probe_transient_error_retries_without_failing(dq_env):
     """A single probe failure must not abandon the scheduled stream."""
-    import ytdl
 
     notifier = AsyncMock()
     url = "https://example.com/live-transient"
@@ -1153,7 +1148,6 @@ async def test_probe_transient_error_retries_without_failing(dq_env):
 
 @pytest.mark.asyncio
 async def test_probe_gives_up_after_max_failures(dq_env):
-    import ytdl
 
     notifier = AsyncMock()
     url = "https://example.com/live-dead"
@@ -1181,7 +1175,6 @@ async def test_probe_gives_up_after_max_failures(dq_env):
 @pytest.mark.asyncio
 async def test_probe_recovers_after_transient_then_starts(dq_env):
     """A transient failure followed by a successful live probe should start the download."""
-    import ytdl
 
     notifier = AsyncMock()
     url = "https://example.com/live-recover"
@@ -1639,7 +1632,7 @@ async def test_a_process_that_dies_silently_is_tried_once_more(dq_env, runs, tri
     download = _make_download(dq_env, status="queued")
     await dq.queue.put(download)
     processes = _Processes(*runs)
-    with patch.object(ytdl, "_MP_CTX", processes):
+    with patch.object(download_process, "_MP_CTX", processes):
         await dq._DownloadQueue__start_download(download)
     info = dq.done.get(download.info.url).info
     assert (processes.started, info.status) == (tries, status)
@@ -1721,7 +1714,7 @@ async def test_cancel_outside_any_add_does_not_block_a_later_add(dq_env):
 def test_every_download_info_field_has_a_default_for_old_records():
     # A field missing from _DOWNLOAD_INFO_DEFAULTS is simply absent on records
     # written before it existed, and reading it then raises AttributeError.
-    from ytdl import _DOWNLOAD_INFO_DEFAULTS
+    from download_info import _DOWNLOAD_INFO_DEFAULTS
 
     always_stored = {"id", "title", "url", "quality", "download_type", "format", "timestamp",
                      "ytdl_options_presets"}
@@ -1733,7 +1726,7 @@ def test_every_download_info_field_has_a_default_for_old_records():
 
 
 def test_record_from_an_old_version_gets_every_default():
-    from ytdl import _DOWNLOAD_INFO_DEFAULTS
+    from download_info import _DOWNLOAD_INFO_DEFAULTS
 
     info = _download_info_from_record({"id": "i", "title": "t", "url": "u", "quality": "best",
                                        "download_type": "video", "format": "any", "timestamp": 1})

@@ -12,7 +12,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ytdl import DownloadInfo, PersistentQueue
+from download_info import DownloadInfo
+from persistent_queue import PersistentQueue
 
 
 class _FakeDownload:
@@ -163,6 +164,15 @@ class PersistentQueueTests(unittest.IsolatedAsyncioTestCase):
                 payload = json.load(f)
             self.assertNotIn("entry", payload["items"][0]["info"])
 
+    def test_loads_a_shelf_from_when_the_class_was_in_ytdl(self):
+        # The shelf stores the class under the name of its module then.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(DownloadInfo, "__module__", "ytdl"):
+            path = os.path.join(tmp, "queue")
+            _create_legacy_shelf(path, _make_info("http://legacy.example"))
+            pq = PersistentQueue("queue", path)
+            pq.load()
+            self.assertEqual(pq.get("http://legacy.example").info.title, "Title")
+
     def test_invalid_json_is_quarantined_and_legacy_is_imported(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "queue")
@@ -248,7 +258,7 @@ class PersistentQueueTests(unittest.IsolatedAsyncioTestCase):
                     raise OSError("simulated shelf failure")
                 return orig_save(store, data)
 
-            with patch("ytdl.AtomicJsonStore.save", bad_save):
+            with patch("persistent_queue.AtomicJsonStore.save", bad_save):
                 with self.assertRaises(OSError):
                     await pq.put(dl)
 
@@ -270,7 +280,7 @@ class PersistentQueueTests(unittest.IsolatedAsyncioTestCase):
                     raise OSError("simulated shelf failure")
                 return orig_save(store, data)
 
-            with patch("ytdl.AtomicJsonStore.save", bad_save):
+            with patch("persistent_queue.AtomicJsonStore.save", bad_save):
                 with self.assertRaises(OSError):
                     await pq.put(second)
 
@@ -298,7 +308,7 @@ class StateWriteOffEventLoopTests(unittest.IsolatedAsyncioTestCase):
                 save_threads.append(threading.get_ident())
                 return orig_save(store, data)
 
-            with patch("ytdl.AtomicJsonStore.save", recording_save):
+            with patch("persistent_queue.AtomicJsonStore.save", recording_save):
                 await pq.put(_FakeDownload(_make_info("http://a.example")))
 
             self.assertEqual(len(save_threads), 1)
@@ -324,7 +334,7 @@ class StateWriteOffEventLoopTests(unittest.IsolatedAsyncioTestCase):
 
             ticking = asyncio.create_task(ticker())
             try:
-                with patch("ytdl.AtomicJsonStore.save", slow_save):
+                with patch("persistent_queue.AtomicJsonStore.save", slow_save):
                     await pq.put(_FakeDownload(_make_info("http://a.example")))
             finally:
                 ticking.cancel()

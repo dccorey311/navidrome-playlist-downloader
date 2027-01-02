@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import persistent_queue
 import ytdl
 from cookie_file import cookie_problem
 from tests.test_download_queue import _make_download, dq_env  # noqa: F401
@@ -43,7 +44,7 @@ async def test_all_songs_of_an_import_are_saved_when_it_answers(dq_env):  # noqa
 async def test_nothing_is_queued_when_it_cannot_be_saved(dq_env):  # noqa: F811
     queue = _queue(dq_env)
     with patch.object(DownloadQueue, START, new=AsyncMock()) as started, \
-            patch("ytdl.AtomicJsonStore.save", side_effect=OSError("full")):
+            patch("persistent_queue.AtomicJsonStore.save", side_effect=OSError("full")):
         with pytest.raises(OSError):
             await queue.add_songs(SONGS)
     assert queue.queue.empty() and not started.called
@@ -65,7 +66,7 @@ async def test_being_stopped_while_starting_loses_nothing(dq_env):  # noqa: F811
     with patch.object(DownloadQueue, START, new=AsyncMock()):
         await first.add_songs(SONGS)
         second = _queue(dq_env)
-        real, writes = ytdl.AtomicJsonStore.save, []
+        real, writes = persistent_queue.AtomicJsonStore.save, []
 
         def stopped_after_four(store, data):
             if len(writes) == 4:
@@ -73,7 +74,7 @@ async def test_being_stopped_while_starting_loses_nothing(dq_env):  # noqa: F811
             writes.append(1)
             return real(store, data)
 
-        with patch("ytdl.AtomicJsonStore.save", stopped_after_four):
+        with patch("persistent_queue.AtomicJsonStore.save", stopped_after_four):
             with pytest.raises(KeyboardInterrupt):
                 await second._DownloadQueue__import_queue()
         assert sorted(_saved(dq_env)) == sorted(URLS)
@@ -96,7 +97,7 @@ async def test_a_full_disk_does_not_leave_a_song_stuck(dq_env):  # noqa: F811
     queue = _queue(dq_env)
     download = _make_download(dq_env, status="error")
     await queue.queue.put(download)
-    with patch("ytdl.AtomicJsonStore.save", side_effect=OSError("full")):
+    with patch("persistent_queue.AtomicJsonStore.save", side_effect=OSError("full")):
         await queue._post_download_cleanup(download)
     await asyncio.sleep(0)
     assert queue.queue.empty() and queue.done.exists(download.info.url)

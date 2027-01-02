@@ -11,7 +11,9 @@ import pytest
 
 from held_songs import held_songs
 from tests.test_download_queue import dq_env  # noqa: F401
-from ytdl import Download, DownloadInfo, DownloadQueue
+from download_process import Download
+from download_info import DownloadInfo
+from ytdl import DownloadQueue
 
 URL = "https://www.youtube.com/watch?v=video00000"
 REASON = "It is in your library already: Ana/Singles/Ana - Song.mp3"

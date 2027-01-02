@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-import ytdl
+import download_process
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the app forks on Linux only")
 
@@ -23,13 +23,13 @@ def connection():
 
 def test_a_running_download_does_not_hold_connections_and_can_report(connection):
     browser, ours = connection
-    reports = ytdl._StatusPipe()
+    reports = download_process._StatusPipe()
 
     def work():
         reports.put("started")
         time.sleep(30)
 
-    process = ytdl._MP_CTX.Process(target=work)
+    process = download_process._MP_CTX.Process(target=work)
     process.start()
     reports.process_started()
     try:
