@@ -106,6 +106,21 @@ describe('PlaylistsTabComponent', () => {
     expect(button('Save order').disabled).toBe(true);
   });
 
+  it('keeps an order that is not saved yet when the name or the visibility changes', () => {
+    open();
+    press(root.querySelectorAll<HTMLElement>('[aria-label="Move down"]')[0]);
+    root.querySelector<HTMLInputElement>('[aria-label="Playlist name"]')!.value = 'New';
+    press(button('Rename'));
+    http.expectOne({ method: 'PATCH', url }).flush({ ok: true });
+    press(root.querySelector<HTMLElement>('.add-url-box input[type=checkbox]')!);
+    http.expectOne({ method: 'PATCH', url }).flush({ ok: true });
+    http.match({ method: 'GET', url }).forEach((request) => request.flush(DETAIL));
+    fixture.detectChanges();
+    expect(fixture.componentInstance.detail()).toMatchObject({ name: 'New', public: true });
+    press(button('Save order'));
+    expect(http.expectOne(`${url}/tracks`).request.body).toEqual({ song_ids: ['b', 'a', 'a'] });
+  });
+
   it('renames and changes who can see it', () => {
     open();
     const name = root.querySelector<HTMLInputElement>('[aria-label="Playlist name"]')!;

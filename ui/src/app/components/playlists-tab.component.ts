@@ -130,11 +130,15 @@ export class PlaylistsTabComponent {
       this.error.set('Please enter a name.');
       return;
     }
-    this.act((id) => this.api.updatePlaylist(id, { name: name.trim() }));
+    this.update({ name: name.trim() });
   }
 
   setPublic(isPublic: boolean) {
-    this.act((id) => this.api.updatePlaylist(id, { public: isPublic }));
+    this.update({ public: isPublic });
+  }
+
+  private update(change: { name?: string; public?: boolean }) {
+    this.act((id) => this.api.updatePlaylist(id, change), change);
   }
 
   removeTicked() {
@@ -165,8 +169,11 @@ export class PlaylistsTabComponent {
     });
   }
 
-  /** Make a change, then show the playlist as Navidrome has it now. */
-  private act(change: (id: string) => Observable<unknown>) {
+  /**
+   * Make a change, then show the playlist as Navidrome has it now. With an order that isn't
+   * saved yet, show only what was *changed*: loading the songs again would undo it.
+   */
+  private act(change: (id: string) => Observable<unknown>, changed?: Partial<PlaylistSummary>) {
     const playlist = this.detail();
     if (!playlist) {
       return;
@@ -174,7 +181,12 @@ export class PlaylistsTabComponent {
     this.error.set('');
     change(playlist.id).subscribe({
       next: () => {
-        if (this.playlistId() === playlist.id) {
+        if (this.playlistId() !== playlist.id) {
+          return;
+        }
+        if (changed && this.reordered()) {
+          this.detail.update((detail) => detail && { ...detail, ...changed });
+        } else {
           this.load(playlist.id);
         }
       },
