@@ -17,7 +17,7 @@ import {
   faTimesCircle,
   faTrashAlt,
 } from '@fortawesome/free-solid-svg-icons';
-import { Observable, Subscription } from 'rxjs';
+import { Observable, Subscription, tap } from 'rxjs';
 import { errorMessage } from '../error-message';
 import { formatDuration } from '../pipes';
 import {
@@ -130,20 +130,32 @@ export class PlaylistsTabComponent {
       this.error.set('Please enter a name.');
       return;
     }
-    this.act((id) => this.api.updatePlaylist(id, { name: name.trim() }));
+    this.update({ name: name.trim() });
   }
 
   setPublic(isPublic: boolean) {
-    this.act((id) => this.api.updatePlaylist(id, { public: isPublic }));
+    this.update({ public: isPublic });
+  }
+
+  private update(change: { name?: string; public?: boolean }) {
+    this.act((id) => this.api.updatePlaylist(id, change), change);
   }
 
   removeTicked() {
     const tracks = this.detail()?.tracks ?? [];
-    const entries = [...this.ticked()].map((position) => ({
+    const ticked = this.ticked();
+    if (!ticked.size) {
+      return;
+    }
+    const entries = [...ticked].map((position) => ({
       index: tracks[position].index,
       id: tracks[position].id,
     }));
-    this.act((id) => this.api.removeTracks(id, entries));
+    // At once, so that a second press can't remove the songs that move up.
+    this.ticked.set(new Set());
+    this.act((id) =>
+      this.api.removeTracks(id, entries).pipe(tap({ error: () => this.ticked.set(ticked) })),
+    );
   }
 
   saveOrder() {
@@ -165,8 +177,11 @@ export class PlaylistsTabComponent {
     });
   }
 
-  /** Make a change, then show the playlist as Navidrome has it now. */
-  private act(change: (id: string) => Observable<unknown>) {
+  /**
+   * Make a change, then show the playlist as Navidrome has it now. With an order that isn't
+   * saved yet, show only what was *changed*: loading the songs again would undo it.
+   */
+  private act(change: (id: string) => Observable<unknown>, changed?: Partial<PlaylistSummary>) {
     const playlist = this.detail();
     if (!playlist) {
       return;
@@ -174,7 +189,12 @@ export class PlaylistsTabComponent {
     this.error.set('');
     change(playlist.id).subscribe({
       next: () => {
-        if (this.playlistId() === playlist.id) {
+        if (this.playlistId() !== playlist.id) {
+          return;
+        }
+        if (changed && this.reordered()) {
+          this.detail.update((detail) => detail && { ...detail, ...changed });
+        } else {
           this.load(playlist.id);
         }
       },

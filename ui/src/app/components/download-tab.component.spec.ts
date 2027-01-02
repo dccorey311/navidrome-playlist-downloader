@@ -740,6 +740,35 @@ describe('DownloadTabComponent', () => {
   // Issue #424: ffmpeg work after the bytes land (merge, re-encode, split) used
   // to leave the row on a full, frozen bar with the item counted as neither
   // active nor queued.
+  describe('a long list of completed downloads', () => {
+    const fill = (count: number) => {
+      for (let i = 0; i < count; i++) {
+        const fields = { title: `Song ${i}`, url: `u${i}`, status: 'finished', filename: `${i}.mp3` };
+        downloads.done.set(`u${i}`, fields as unknown as Download);
+      }
+    };
+
+    it('shows the first rows, and more when asked', () => {
+      fill(450);
+      const fixture = TestBed.createComponent(DownloadTabComponent);
+      fixture.detectChanges();
+      const root: HTMLElement = fixture.nativeElement;
+      const rows = () => root.querySelectorAll('app-completed-section tbody tr').length;
+      const more = () =>
+        Array.from(root.querySelectorAll('button')).find((b) => b.textContent?.includes('Show more'));
+      expect(rows()).toBe(200);
+      expect(root.querySelector('app-completed-section tbody tr')!.textContent).toContain('Song 449');
+      expect(more()!.textContent).toContain('Show more (250 hidden)');
+      more()!.click();
+      fixture.detectChanges();
+      expect(rows()).toBe(400);
+      more()!.click();
+      fixture.detectChanges();
+      expect(rows()).toBe(450);
+      expect(more()).toBeUndefined();
+    });
+  });
+
   describe('post-processing is visible (#424)', () => {
     const queueEntry = (status: string): Download => ({
       id: 'vid1',

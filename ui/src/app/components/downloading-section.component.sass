@@ -1,5 +1,7 @@
 @use '../styles/sections'
 
 .download-progressbar
+    // Gliding to each new value kept the browser painting without a pause.
+    --bs-progress-bar-transition: none
     width: 12rem
     margin-left: auto

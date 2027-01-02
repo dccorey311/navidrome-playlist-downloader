@@ -56,6 +56,7 @@ describe('ImportTabComponent', () => {
   };
 
   beforeEach(async () => {
+    sessionStorage.clear();
     downloads.queue.clear();
     downloads.done.clear();
     vi.useFakeTimers();
@@ -173,6 +174,49 @@ describe('ImportTabComponent', () => {
     vi.advanceTimersByTime(0);
     http.expectOne('api/import/job1').flush({ ...JOB, rows: undefined });
     http.expectOne('api/import/job1').flush(JOB);
+  });
+
+  const offline = () => new ProgressEvent('error');
+
+  it('goes on with an import when the server was out of reach for a moment', () => {
+    match();
+    vi.advanceTimersByTime(0);
+    http.expectOne('api/import/job1').error(offline());
+    fixture.detectChanges();
+    expect(button('Match').disabled).toBe(true);
+    vi.advanceTimersByTime(1000);
+    http.expectOne('api/import/job1').flush('', { status: 502, statusText: 'Bad Gateway' });
+    vi.advanceTimersByTime(1000);
+    http.expectOne('api/import/job1').flush({ ...JOB, rows: undefined });
+    http.expectOne('api/import/job1').error(offline());
+    vi.advanceTimersByTime(1000);
+    http.expectOne('api/import/job1').flush(JOB);
+    http.expectOne('api/playlists').flush({ playlists: [] });
+    fixture.componentRef.setInput('page', 'review');
+    fixture.detectChanges();
+    expect(rows().length).toBe(3);
+    expect(text()).not.toContain("Can't reach the server");
+  });
+
+  it('gives up on a server that stays away', () => {
+    match();
+    vi.advanceTimersByTime(0);
+    for (let i = 0; i <= 120; i++) {
+      http.match('api/import/job1').forEach((request) => request.error(offline()));
+      vi.advanceTimersByTime(1000);
+    }
+    fixture.detectChanges();
+    expect(text()).toContain("Can't reach the server.");
+    expect(button('Match').disabled).toBe(false);
+  });
+
+  it('waits for an answer that takes longer than a second', () => {
+    match();
+    vi.advanceTimersByTime(0);
+    const slow = http.expectOne('api/import/job1');
+    vi.advanceTimersByTime(5000);
+    expect(slow.cancelled).toBe(false);
+    http.expectNone('api/import/job1');
   });
 
   it('ticks only certain matches, counts, filters and ticks in bulk', () => {
@@ -533,6 +577,69 @@ describe('ImportTabComponent', () => {
     expect(text()).toContain('Searching YouTube… 1 / 3');
     finishSearch();
     expect(text()).toContain('1 found, 1 unsure, 1 not found.');
+  });
+
+  it('keeps what was picked while a search from before was still running', () => {
+    open(
+      {
+        ...MANY, downloads: {}, search: { ...RUNNING, results: RESULTS.slice(0, 2) },
+      } as unknown as { id: string },
+      'review',
+    );
+    http.expectOne('api/playlists').flush({ playlists: [] });
+    vi.advanceTimersByTime(0);
+    http.expectOne('api/import/job1/search').flush(RUNNING);
+    fixture.detectChanges();
+    rows()[2].querySelector<HTMLInputElement>('.video input[type=checkbox]')!.click();
+    rows()[3].querySelectorAll<HTMLInputElement>('.video input[type=radio]')[1].click();
+    fixture.detectChanges();
+    expect(text()).toContain('Download selected (1)');
+    finishSearch();
+    starting('Download selected (1)').click();
+    expect(http.expectOne('api/import/job1/download').request.body).toEqual({
+      songs: [{ index: 3, video_id: 'v3b' }],
+    });
+    expect(rows()[4].textContent).toContain('YouTube only has a live recording.');
+  });
+
+  it('brings the ticks and choices back after a new login or a reload', () => {
+    const job = { ...MANY, downloads: {}, search: { ...RUNNING, state: 'done', results: RESULTS } };
+    const back = (now: object) => {
+      fixture.destroy();
+      open(now as { id: string }, 'review');
+      http.expectOne('api/playlists').flush({ playlists: [] });
+      fixture.detectChanges();
+    };
+    back(job);
+    rows()[0].querySelector('input')!.click();
+    const select = rows()[1].querySelector('select')!;
+    select.value = '1';
+    select.dispatchEvent(new Event('change'));
+    rows()[1].querySelector('input')!.click();
+    rows()[2].querySelector<HTMLInputElement>('.video input[type=checkbox]')!.click();
+    rows()[3].querySelectorAll<HTMLInputElement>('.video input[type=radio]')[1].click();
+    fixture.componentInstance.name.set('My name');
+    fixture.componentInstance.isPublic.set(true);
+    fixture.detectChanges();
+
+    back(job);
+    expect(ticks()).toEqual([false, true, false, false, false]);
+    expect(rows()[1].querySelector('select')!.value).toBe('1');
+    expect(fixture.componentInstance.picked().map((row) => row.index)).toEqual([3]);
+    expect(rows()[3].querySelectorAll<HTMLInputElement>('.video input[type=radio]')[1].checked).toBe(true);
+    expect(fixture.componentInstance.name()).toBe('My name');
+    expect(fixture.componentInstance.isPublic()).toBe(true);
+
+    // Found in the library since, and sent from another device.
+    const found = { ...MANY.rows[2], status: 'matched', candidates: [candidate('new', 0.99)] };
+    back({ ...job, rows: job.rows.map((row) => (row.index === 2 ? found : row)), downloads: { 3: 'v3b' } });
+    expect(ticks()).toEqual([false, true, true, false, false]);
+    expect(fixture.componentInstance.picked()).toEqual([]);
+
+    // Another import has nothing to do with it.
+    fixture.componentInstance.startOver();
+    back(job);
+    expect(ticks()).toEqual([true, false, false, false, false]);
   });
 
   it('goes on following songs that are still being matched', () => {

@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, DestroyRef, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DestroyRef, effect, inject, signal } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { SwUpdate } from '@angular/service-worker';
 import { LoginComponent, ShellComponent, ToastContainerComponent } from './components';
@@ -38,6 +38,13 @@ export class App {
     if (updates?.isEnabled) {
       updates.versionUpdates.pipe(takeUntilDestroyed(inject(DestroyRef))).subscribe((event) => {
         if (event.type === 'VERSION_READY') this.outdated.set(true);
+      });
+      // Otherwise only a reload looks for one, and a page can stay open for days. A new version
+      // restarts the server, which ends every login.
+      effect(() => {
+        if (this.session.info()) {
+          updates.checkForUpdate().catch(() => false);
+        }
       });
     }
   }

@@ -5,7 +5,7 @@ import { SwUpdate } from '@angular/service-worker';
 import { Subject } from 'rxjs';
 import { App } from './app';
 import { MeTubeSocket } from './services/metube-socket.service';
-import { sessionInterceptor } from './services/session.service';
+import { SessionService, sessionInterceptor } from './services/session.service';
 
 class SocketStub {
   subjects: Record<string, Subject<unknown>> = {};
@@ -31,6 +31,7 @@ describe('App', () => {
   let fixture: ComponentFixture<App>;
   let root: HTMLElement;
   let versions: Subject<{ type: string }>;
+  let checkForUpdate: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
     location.hash = '';
@@ -42,13 +43,14 @@ describe('App', () => {
     });
     socket = new SocketStub();
     versions = new Subject();
+    checkForUpdate = vi.fn().mockResolvedValue(false);
     TestBed.configureTestingModule({
       imports: [App],
       providers: [
         provideHttpClient(withInterceptors([sessionInterceptor])),
         provideHttpClientTesting(),
         { provide: MeTubeSocket, useValue: socket },
-        { provide: SwUpdate, useValue: { isEnabled: true, versionUpdates: versions } },
+        { provide: SwUpdate, useValue: { isEnabled: true, versionUpdates: versions, checkForUpdate } },
       ],
     });
     http = TestBed.inject(HttpTestingController);
@@ -82,6 +84,21 @@ describe('App', () => {
     fixture.detectChanges();
     expect(root.textContent).toContain("There's a new version of this app.");
     expect(button('Reload')).toBeTruthy();
+  });
+
+  it('looks for a new version after each login, which a restart of the server asks for', () => {
+    start({ authenticated: false });
+    expect(checkForUpdate).not.toHaveBeenCalled();
+    const session = TestBed.inject(SessionService);
+    const info = { username: 'corey', csrf_token: 't', max_tracks: 1, navidrome_url: '' };
+    session.info.set(info);
+    fixture.detectChanges();
+    expect(checkForUpdate).toHaveBeenCalledTimes(1);
+    session.expire();
+    fixture.detectChanges();
+    session.info.set({ ...info });
+    fixture.detectChanges();
+    expect(checkForUpdate).toHaveBeenCalledTimes(2);
   });
 
   it('is dark unless told otherwise', () => {
