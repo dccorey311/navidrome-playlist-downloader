@@ -353,6 +353,68 @@ def test_a_refusal_without_cookies_to_fall_back_on_is_reported() -> None:
     assert read.cookies == [None]
 
 
+WATCH = "https://www.youtube.com/watch?v=x"
+TRACK = {"id": "x", "album": "A", "description": "Provided to YouTube by A Label"}
+
+
+class Looks:
+    """Stands in for ytdlp_extract: what a quick look gives, and a full one."""
+
+    def __init__(self, quick: dict | Exception, full: dict | Exception) -> None:
+        self.answers = {"quick": quick, "full": full}
+        self.calls: list[str] = []
+
+    def __call__(self, url: str, extra: dict, *, cookiefile: str | None = None) -> dict:
+        self.calls.append("quick" if "extractor_args" in extra else "full")
+        answer = self.answers[self.calls[-1]]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def test_a_video_is_settled_by_a_quick_look() -> None:
+    look = Looks(TRACK, {})
+    assert SignedOutExtractor(lambda: "cookies.txt", look)(WATCH, {}) == TRACK
+    assert look.calls == ["quick"]
+
+
+@pytest.mark.parametrize(
+    "quick",
+    [
+        ProviderError("timed out"),
+        ProviderError("this player can't have it", gone=True),
+        ProviderError("age", needs_login=True),
+        # The square cover of a released track is only listed by the other players.
+        {"id": "x", "album": "A", "thumbnails": [{"width": 1280, "height": 720}]},
+    ],
+)
+def test_what_a_quick_look_does_not_settle_is_read_in_full(quick: dict | Exception) -> None:
+    look = Looks(quick, TRACK)
+    assert SignedOutExtractor(lambda: None, look)(WATCH, {}) == TRACK
+    assert look.calls == ["quick", "full"]
+
+
+def test_a_video_that_cannot_be_played_still_fails() -> None:
+    look = Looks(ProviderError("no", gone=True), ProviderError("no", gone=True))
+    with pytest.raises(ProviderError) as failed:
+        SignedOutExtractor(lambda: None, look)(WATCH, {})
+    assert failed.value.gone and look.calls == ["quick", "full"]
+
+
+def test_when_only_the_quick_look_is_refused_it_is_left_out_for_a_while() -> None:
+    look = Looks(YouTubeRefused("no"), TRACK)
+    search = SignedOutExtractor(lambda: None, look)
+    assert search(WATCH, {}) == search(WATCH, {}) == TRACK
+    assert look.calls == ["quick", "full", "full"]
+
+
+def test_a_refusal_of_the_full_look_is_reported() -> None:
+    look = Looks(YouTubeRefused("no"), YouTubeRefused("no"))
+    with pytest.raises(YouTubeRefused):
+        SignedOutExtractor(lambda: None, look)(WATCH, {})
+    assert look.calls == ["quick", "full"]
+
+
 async def test_the_importer_searches_signed_out_and_reads_playlists_signed_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

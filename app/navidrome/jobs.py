@@ -40,6 +40,10 @@ from navidrome.video_search import UNREAD, VIDEO_SEARCH_CONCURRENCY, VideoMatch,
 
 log = logging.getLogger(__name__)
 
+# How long what YouTube had for a song is taken for granted, and for how many songs.
+FOUND_FOR_S = 12 * 3600
+MAX_FOUND = 2000
+
 
 class JobState(StrEnum):
     FETCHING = "fetching"
@@ -207,6 +211,15 @@ class ImportJob(Job):
         return {**self.search.progress(), "results": found}
 
 
+def _own_video(job: ImportJob, row: Row) -> str | None:
+    return row.source.source_id if job.source == Source.YOUTUBE else None
+
+
+def _song_key(job: ImportJob, row: Row) -> str:
+    """The same for songs that a search can't tell apart."""
+    return repr(replace(row.source, source_id=_own_video(job, row)))
+
+
 ProviderFactory = Callable[[Source], Provider]
 
 
@@ -224,6 +237,8 @@ class ImportRunner:
     _searching: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(VIDEO_SEARCH_CONCURRENCY)
     )
+    # What earlier searches found and when, whoever asked: it costs YouTube nothing to ask again.
+    _found: dict[str, tuple[float, VideoMatch]] = field(default_factory=dict)
 
     def start(self, url: str, creds: Credentials) -> ImportJob:
         job = ImportJob()
@@ -239,13 +254,28 @@ class ImportRunner:
         # A song that is in the playlist twice is searched once.
         same: dict[str, list[Row]] = {}
         for row in (job.rows[i] for i in indexes):
-            own = row.source.source_id if job.source == Source.YOUTUBE else None
-            same.setdefault(repr(replace(row.source, source_id=own)), []).append(row)
+            same.setdefault(_song_key(job, row), []).append(row)
         job.search = SearchJob(total=len(indexes))
         job.search.task = asyncio.create_task(
             self._search_videos(job, job.search, list(same.values()))
         )
         return job.search
+
+    def forget(self, job: ImportJob, index: int) -> None:
+        """Search for a song anew next time: if its download worked, nobody will have to."""
+        self._found.pop(_song_key(job, job.rows[index]), None)
+
+    def _remember(self, key: str, match: VideoMatch) -> None:
+        if match.status is MatchStatus.UNCHECKED:
+            return
+        self._found.pop(key, None)  # so that the oldest is always first
+        self._found[key] = (time.monotonic(), match)
+        if len(self._found) > MAX_FOUND:
+            del self._found[next(iter(self._found))]
+
+    def _remembered(self, key: str) -> VideoMatch | None:
+        found_at, match = self._found.get(key, (0.0, None))
+        return match if time.monotonic() - found_at < FOUND_FOR_S else None
 
     async def resolve(self, url: str) -> PlaylistRef:
         url = find_playlist_link(url)
@@ -299,20 +329,24 @@ class ImportRunner:
     ) -> None:
         async def one(rows: list[Row]) -> None:
             row = rows[0]
-            async with self._searching:
-                if search.error:
-                    return  # not searched: no result, so the page offers it again
-                own = row.source.source_id if job.source == Source.YOUTUBE else None
-                try:
-                    match = await find_videos(row.source, self.extract, self.threshold, own=own)
-                except YouTubeRefused as exc:
-                    # Songs that are being looked up right now still end normally.
-                    search.error = str(exc)
-                    search.touch()
-                    return
-                except Exception:
-                    log.exception("Could not search for song %d", row.index)
-                    match = VideoMatch(MatchStatus.UNCHECKED, (), UNREAD)
+            key = _song_key(job, row)
+            if not (match := self._remembered(key)):
+                async with self._searching:
+                    if search.error:
+                        return  # not searched: no result, so the page offers it again
+                    try:
+                        match = await find_videos(
+                            row.source, self.extract, self.threshold, own=_own_video(job, row)
+                        )
+                    except YouTubeRefused as exc:
+                        # Songs that are being looked up right now still end normally.
+                        search.error = str(exc)
+                        search.touch()
+                        return
+                    except Exception:
+                        log.exception("Could not search for song %d", row.index)
+                        match = VideoMatch(MatchStatus.UNCHECKED, (), UNREAD)
+                self._remember(key, match)
             job.videos |= {row.index: match for row in rows}
             search.done += len(rows)
             search.touch()

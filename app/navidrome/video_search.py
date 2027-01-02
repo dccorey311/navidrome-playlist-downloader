@@ -54,7 +54,13 @@ from navidrome.normalize import (
     strip_film_credit,
 )
 from navidrome.providers.base import ProviderError, SourceTrack
-from navidrome.providers.youtube import Extractor, YouTubeRefused, entry_to_track
+from navidrome.providers.youtube import (
+    Extractor,
+    YouTubeRefused,
+    entry_to_track,
+    has_cover,
+    is_delivered,
+)
 from navidrome.subsonic import Song
 
 LOOKUPS = 3
@@ -179,20 +185,6 @@ def _as_song(entry: dict[str, Any], track: SourceTrack) -> Song | None:
         album=(named.album or "") if track.album else "",
         duration_s=round(named.duration_ms / 1000) if named.duration_ms else None,
     )
-
-
-def is_delivered(entry: dict[str, Any]) -> bool:
-    """A label's own track, whose picture is its cover on a wide background."""
-    return str(entry.get("description") or "").startswith("Provided to YouTube by")
-
-
-def _has_cover(entry: dict[str, Any]) -> bool:
-    sizes = [
-        (thumb.get("width"), thumb.get("height"))
-        for thumb in entry.get("thumbnails") or []
-        if isinstance(thumb, dict) and thumb.get("width")
-    ]
-    return is_delivered(entry) or not sizes or any(width == height for width, height in sizes)
 
 
 def _uploader(track: SourceTrack, entry: dict[str, Any], artist: float) -> Uploader:
@@ -373,7 +365,7 @@ def _judge(
         and score >= threshold
     )
     released = bool(album)
-    problem = NO_ALBUM if not released else "" if _has_cover(entry) else NO_COVER
+    problem = NO_ALBUM if not released else "" if has_cover(entry) else NO_COVER
     doubt = ""
     if problem:
         doubt = problem
@@ -513,7 +505,7 @@ async def find_videos(
         return await look([upload.entry for upload in judge(known)] + unknown)
 
     if own and (video := await get(watch_url(own), VIDEO_OPTIONS)):
-        released = str(video.get("album") or "").strip() and _has_cover(video)
+        released = str(video.get("album") or "").strip() and has_cover(video)
         if released and not _is_clean(video, must_be_explicit=False):
             playlist_video = {**video, "id": own}
             names = [str(a) for a in video.get("artists") or []] or track.artists

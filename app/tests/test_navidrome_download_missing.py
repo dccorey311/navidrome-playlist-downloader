@@ -14,6 +14,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from navidrome import jobs
 from navidrome.jobs import VIDEO_SEARCH_CONCURRENCY
 from navidrome.matcher import MatchStatus
 from navidrome.providers.base import ProviderError, SourcePlaylist, SourceTrack
@@ -572,6 +573,55 @@ async def test_the_search_stops_when_youtube_refuses_and_keeps_its_results(youtu
         await p.post("search", {"rows": list(range(6, 30))})
         found = await p.search()
         assert found["error"] is None and len(found["results"]) >= 28
+
+
+async def search_all(p) -> dict:
+    """Import the playlist anew, as a friend would, and search for both of its songs."""
+    await p.open(SPOTIFY)
+    await p.post("search", {"rows": [0, 1]})
+    return await p.search()
+
+
+async def test_a_song_searched_before_is_not_asked_for_again(youtube):
+    youtube.add("Nobody One", video("v1", "One", "Nobody", album="A"))
+    async with page(songs("One", "Two"), youtube) as p:
+        first = await search_all(p)
+        assert [r["status"] for r in first["results"]] == ["matched", "missing"]
+        youtube.calls.clear()
+        again = await search_all(p)
+        assert again["results"] == first["results"] and again["done"] == 2
+        assert youtube.calls == []
+
+
+async def test_a_song_whose_download_went_wrong_is_searched_anew(youtube):
+    """It is only searched for again if it never reached the library."""
+    youtube.add("Nobody One", video("v1", "One", "Nobody", album="A"))
+    async with page(songs("One", "Two"), youtube) as p:
+        await search_all(p)
+        await p.post("download", {"songs": [{"index": 0, "video_id": "v1"}]})
+        youtube.add("Nobody One", video("v2", "One", "Nobody", album="A"))
+        found = await search_all(p)
+        assert found["results"][0]["choices"][0]["id"] == "v2"
+
+
+@pytest.mark.parametrize("error", [ProviderError("timed out"), YouTubeRefused("no")])
+async def test_what_youtube_did_not_answer_is_asked_again(youtube, error):
+    youtube.add("Nobody One", video("v1", "One", "Nobody", album="A"))
+    youtube.fail["Nobody One"] = error
+    async with page(songs("One", "Two"), youtube) as p:
+        assert "matched" not in [r["status"] for r in (await search_all(p))["results"]]
+        youtube.fail.clear()
+        assert (await search_all(p))["results"][0]["status"] == "matched"
+
+
+async def test_what_was_found_does_not_count_forever(youtube, monkeypatch):
+    youtube.add("Nobody One", video("v1", "One", "Nobody", album="A"))
+    async with page(songs("One", "Two"), youtube) as p:
+        await search_all(p)
+        youtube.calls.clear()
+        monkeypatch.setattr(jobs, "FOUND_FOR_S", 0)
+        await search_all(p)
+        assert youtube.calls
 
 
 async def test_cancelling_a_search(youtube):
