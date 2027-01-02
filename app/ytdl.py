@@ -150,12 +150,11 @@ _MP_CTX = (
 def _release_inherited_sockets():
     """Let go of the server's sockets in a process forked from it.
 
-    A fork holds a copy of every open connection, and the queue manager, forked
-    at the first download, lives as long as the server. While a copy exists,
-    closing an idle connection never reaches the browser, which then sends its
-    next request into it and waits forever. The numbers are pointed at /dev/null
-    instead of closed, so that a leftover socket object can't close a file
-    opened later under the same number.
+    A fork holds a copy of every open connection for as long as its download
+    runs. While a copy exists, closing an idle connection never reaches the
+    browser, which then sends its next request into it and waits forever. The
+    numbers are pointed at /dev/null instead of closed, so that a leftover
+    socket object can't close a file opened later under the same number.
     """
     null = os.open(os.devnull, os.O_RDWR)
     try:
@@ -173,6 +172,38 @@ def _release_inherited_sockets():
 if sys.platform.startswith('linux'):
     # At the fork itself: multiprocessing opens connections of its own right after it.
     os.register_at_fork(after_in_child=_release_inherited_sockets)
+
+
+class _StatusPipe:
+    """Brings what a download's process reports to the server.
+
+    One for each run, so nothing is shared that could die and take the later
+    downloads with it, and it ends when the process does, however that happens.
+    """
+
+    def __init__(self):
+        # duplex=True would make sockets, which a fork lets go of.
+        self._reader, self._writer = _MP_CTX.Pipe(duplex=False)
+        # yt-dlp can report from several threads.
+        self._lock = _MP_CTX.Lock()
+
+    def put(self, status):
+        with self._lock:
+            self._writer.send(status)
+
+    def process_started(self):
+        """Close the server's own writing end: while it is open, the pipe has no end."""
+        self._writer.close()
+
+    def get(self):
+        """The next report, or None once the process is gone. Raises TimeoutError
+        when none came for _STALL_SECONDS."""
+        try:
+            if self._reader.poll(_STALL_SECONDS):
+                return self._reader.recv()
+        except (EOFError, OSError):  # OSError: it was killed while it wrote
+            return None
+        raise TimeoutError
 
 
 def _exit_reason(exitcode: Optional[int]) -> str:
@@ -210,6 +241,11 @@ _DOWNLOAD_RETRIES = 10
 # before yt-dlp skips it.
 _RETRY_SLEEP_MAX_SECONDS = 60
 
+# A process that reports nothing for this long hangs, and is killed: it would
+# keep its slot for ever, and a few of those stop the queue for everybody.
+# The longest silences of a healthy one are the retries above, up to about
+# fifteen minutes with a timeout before each wait, and converting a long file.
+_STALL_SECONDS = 1800
 
 # How long the other songs wait for a retry once YouTube has refused one.
 _REFUSED_PAUSE_SECONDS = 600
@@ -870,14 +906,6 @@ WORKING_DIR_NAME = '.downloading'
 
 
 class Download:
-    manager = None
-
-    @classmethod
-    def shutdown_manager(cls):
-        if cls.manager is not None:
-            cls.manager.shutdown()
-            cls.manager = None
-
     def __init__(self, download_dir, temp_dir, quality, format, ytdl_opts, info, allow_private=False, state_dir=None, claims_dir=None):
         self._init_state(info)
         self.download_dir = download_dir
@@ -920,6 +948,7 @@ class Download:
         self.tmpfilename = None
         self.status_queue = None
         self.proc = None
+        self.stalled = False
         self.loop = None
         self.notifier = None
         self._executor = None
@@ -1055,7 +1084,9 @@ class Download:
                 SongNamePreProcessor(
                     ydl, directory=self.download_dir, claims=self.claims,
                     clip=clip_label(self.info.clip_start, self.info.clip_end),
-                    problem=check.problem),
+                    problem=check.problem,
+                    # Waiting for another download can take long, but is no stall.
+                    waiting=lambda: self.status_queue.put({'status': 'postprocessing'})),
                 when='pre_process',
             )
         return ydl
@@ -1174,7 +1205,7 @@ class Download:
             log.info(f"Download interrupted: {self.info.title}")
 
     async def start(self, notifier, executor=None):
-        """Run the download, and once more if its process dies without a word.
+        """Run the download, and once more if its process dies or hangs without a word.
 
         yt-dlp's own failures arrive as an 'error' status with a message. A
         process that is killed or crashes sends nothing, which says nothing
@@ -1184,14 +1215,18 @@ class Download:
             await self._run_process(notifier, executor)
             if self.canceled or self.info.status in ('finished', 'error'):
                 return
-            reason = f'The download process stopped unexpectedly ({_exit_reason(self.proc.exitcode)})'
+            if self.stalled:
+                reason = f'The download made no progress for {_STALL_SECONDS // 60} minutes'
+            else:
+                reason = f'The download process stopped unexpectedly ({_exit_reason(self.proc.exitcode)})'
             log.error(f"{reason} while '{self.info.status}': {self.info.title}")
             if last_try:
                 self.info.msg = f'{reason}, twice. Try again, and see the server log if it keeps happening.'
                 return
             # What the dead process left behind would block or corrupt the next.
             self.proc.close()
-            self.proc = self.loop = self.notifier = self.status_task = self._executor = None
+            self.proc = self.status_queue = None
+            self.loop = self.notifier = self.status_task = self._executor = None
             self.info.percent = self.info.speed = self.info.eta = None
             self._remove_working_dir()
             if self.claims is not None:
@@ -1199,11 +1234,11 @@ class Download:
 
     async def _run_process(self, notifier, executor):
         log.info(f"Preparing download for: {self.info.title}")
-        if Download.manager is None:
-            Download.manager = _MP_CTX.Manager()
-        self.status_queue = Download.manager.Queue()
+        self.stalled = False
+        self.status_queue = _StatusPipe()
         self.proc = _MP_CTX.Process(target=self._download)
         self.proc.start()
+        self.status_queue.process_started()
         self.loop = asyncio.get_running_loop()
         self.notifier = notifier
         self._executor = executor
@@ -1211,11 +1246,8 @@ class Download:
         await self.notifier.updated(self.info)
         self.status_task = asyncio.create_task(self.update_status())
         await self.loop.run_in_executor(self._executor, self.proc.join)
-        # Signal update_status to stop and wait for it to finish
-        # so that all status updates (including MoveFiles with correct
+        # Wait until all status updates (including MoveFiles with correct
         # file size) are processed before _post_download_cleanup runs.
-        if self.status_queue is not None:
-            self.status_queue.put(None)
         await self.status_task
 
     def _signal_group(self, sig):
@@ -1263,8 +1295,6 @@ class Download:
             else:
                 self._kill_if_alive()
         self.canceled = True
-        if self.status_queue is not None:
-            self.status_queue.put(None)
 
     def close(self):
         log.info(f"Closing download process for: {self.info.title}")
@@ -1305,6 +1335,13 @@ class Download:
                 # stop polling instead of raising a noisy background-task error.
                 log.info(f"Status polling stopped (executor shut down) for: {self.info.title}")
                 return
+            except TimeoutError:
+                if not self.running():
+                    return  # gone, though something still holds its pipe open
+                log.error(f"No progress for {_STALL_SECONDS} seconds, killing the process of: {self.info.title}")
+                self.stalled = True
+                self._signal_group(signal.SIGKILL)
+                continue  # what it still said, then the end
             if status is None:
                 log.info(f"Status update finished for: {self.info.title}")
                 return
@@ -1503,7 +1540,7 @@ class PersistentQueue:
                     if isinstance(item, dict) and "key" in item and "info" in item
                 ]
                 if payload.get("schema_version") != self.store.schema_version or compact_items != items:
-                    self.store.save({"items": compact_items})
+                    self._rewrite(compact_items)
                 return compact_items
             log.warning("PersistentQueue:%s state file did not contain an items list", self.identifier)
             return []
@@ -1522,8 +1559,16 @@ class PersistentQueue:
             }
             for key, value in sorted(legacy_items, key=lambda item: item[1].timestamp)
         ]
-        self.store.save({"items": items})
+        self._rewrite(items)
         return items
+
+    def _rewrite(self, items):
+        """Save what was just read in today's format. The next change does it too,
+        so a full disk must not keep the server from starting."""
+        try:
+            self.store.save({"items": items})
+        except OSError:
+            log.exception("Could not rewrite the %s list", self.identifier)
 
     async def put(self, value, *, must_save=True):
         await self.put_all([value], must_save=must_save)
@@ -1545,17 +1590,23 @@ class PersistentQueue:
                 log.exception("Could not save the %s list", self.identifier)
 
     async def delete(self, key, *, must_save=True):
+        await self.delete_all([key], must_save=must_save)
+
+    async def delete_all(self, keys, *, must_save=True):
+        """Remove downloads with one write: after an error, all of them are still there."""
         async with self._lock:
-            if key in self.dict:
-                old = self.dict[key]
-                del self.dict[key]
-                try:
-                    await self._save_dict_async()
-                except Exception:
-                    if must_save:
-                        self.dict[key] = old
-                        raise
-                    log.exception("Could not save the %s list", self.identifier)
+            before = OrderedDict(self.dict)
+            for key in keys:
+                self.dict.pop(key, None)
+            if len(self.dict) == len(before):
+                return
+            try:
+                await self._save_dict_async()
+            except Exception:
+                if must_save:
+                    self.dict = before
+                    raise
+                log.exception("Could not save the %s list", self.identifier)
 
     def empty(self):
         return not bool(self.dict)
@@ -1594,6 +1645,9 @@ class DownloadQueue:
         # a playlist re-queue an item the user had just canceled.
         self._canceled_urls = set()
         self._adds_in_flight = 0
+        # Held from looking whether a song is queued until it is: two people
+        # asking for the same one at once started it twice.
+        self._adding = asyncio.Lock()
         self._scheduled_probe_at: dict[str, float] = {}
         self._scheduled_probe_failures: dict[str, int] = {}
         self._live_monitor_task: Optional[asyncio.Task] = None
@@ -1627,8 +1681,8 @@ class DownloadQueue:
         self._fixed_options_of(info).apply_to(info)
         # A saved download can stop being addable across a restart. Dropping it
         # would lose it without a trace, so keep it as a failed entry the user
-        # can see and retry.
-        error = await self.__add_download(info, auto_start)
+        # can see and retry. It is on disk already, so a full one must not stop it.
+        error = await self.__add_download(info, auto_start, must_save=False)
         if error is not None:
             log.warning(f'could not restore download {info.url}: {error["msg"]}')
             info.status = 'error'
@@ -1805,9 +1859,9 @@ class DownloadQueue:
         await self.notifier.updated(info)
         bg_tasks.create_task(self.__start_download(download), name="start_download")
 
-    async def _schedule_upcoming_download(self, download: Download) -> None:
+    async def _schedule_upcoming_download(self, download: Download, *, must_save=True) -> None:
         download.info.status = 'scheduled'
-        await self.queue.put(download)
+        await self.queue.put(download, must_save=must_save)
         self._register_scheduled(download)
 
     def _force_start_scheduled(self, download: Download) -> None:
@@ -1865,13 +1919,15 @@ class DownloadQueue:
                 download.info.filename = None
                 download.info.size = None
         download.close()
+        # As of now: canceling a song that is already being listed changes nothing.
+        canceled = download.canceled
         if self.queue.exists(download.info.url):
-            if not download.canceled:
+            if not canceled:
                 # First, so that being stopped in between can't lose the song. Nor may
                 # a full disk: the song is done, whether that can be written or not.
                 await self.done.put(download, must_save=False)
             await self.queue.delete(download.info.url, must_save=False)
-            if download.canceled:
+            if canceled:
                 bg_tasks.create_task(self.notifier.canceled(download.info.url), name="notify_canceled")
             else:
                 bg_tasks.create_task(self.notifier.completed(download.info), name="notify_completed")
@@ -1965,7 +2021,7 @@ class DownloadQueue:
             claims_dir=self._claims_dir)
         return download, None
 
-    async def __add_download(self, dl, auto_start):
+    async def __add_download(self, dl, auto_start, *, must_save=True):
         download, error_message = self.__make_download(dl)
         if error_message is not None:
             return error_message
@@ -1975,13 +2031,13 @@ class DownloadQueue:
         )
         if auto_start is True:
             if is_upcoming:
-                await self._schedule_upcoming_download(download)
+                await self._schedule_upcoming_download(download, must_save=must_save)
             else:
                 download.info.status = 'queued'
-                await self.queue.put(download)
+                await self.queue.put(download, must_save=must_save)
                 bg_tasks.create_task(self.__start_download(download), name="start_download")
         else:
-            await self.pending.put(download)
+            await self.pending.put(download, must_save=must_save)
         await self.notifier.added(dl)
 
     async def __add_entry(self, entry, options: DownloadOptions, already, _add_gen=None, retry_entry=None):
@@ -2051,38 +2107,39 @@ class DownloadQueue:
         elif etype == 'video':
             log.debug('Processing as a video')
             key = entry.get('webpage_url') or entry['url']
-            if key in self._canceled_urls:
-                log.info(f'Skipping canceled URL: {entry.get("title") or key}')
+            async with self._adding:
+                if key in self._canceled_urls:
+                    log.info(f'Skipping canceled URL: {entry.get("title") or key}')
+                    return {'status': 'ok'}
+                if self.queue.exists(key) or self.pending.exists(key):
+                    # Surface the skip instead of silently no-op'ing, and avoid
+                    # clobbering an existing pending entry's options with a
+                    # fresh DownloadInfo built from possibly-different args.
+                    title = entry.get('title') or key
+                    waiting = self.queue if self.queue.exists(key) else self.pending
+                    known = waiting.get(key).info.wanted
+                    # Two songs of a playlist can lead to one video.
+                    known.extend(w for w in options.wanted if w not in known)
+                    return {'status': 'ok', 'msg': f'Already in queue: {title}'}
+                duration = _media_duration(entry.get('duration'))
+                if duration and options.clip_start is not None and options.clip_start >= duration:
+                    length = yt_dlp.utils.formatSeconds(int(duration))
+                    return {'status': 'error', 'msg': f'The start time is after the end of the song, which is {length} long.'}
+                dl = DownloadInfo(
+                    id=entry['id'],
+                    title=entry.get('title') or entry['id'],
+                    url=key,
+                    error=error,
+                    entry=entry,
+                    live_status=entry.get('live_status'),
+                    live_release_timestamp=entry.get('release_timestamp'),
+                    **options.download_info_fields(),
+                )
+                error = await self.__add_download(dl, options.auto_start)
+                if error is not None:
+                    # Must not read as success.
+                    return error
                 return {'status': 'ok'}
-            if self.queue.exists(key) or self.pending.exists(key):
-                # Surface the skip instead of silently no-op'ing, and avoid
-                # clobbering an existing pending entry's options with a
-                # fresh DownloadInfo built from possibly-different args.
-                title = entry.get('title') or key
-                waiting = self.queue if self.queue.exists(key) else self.pending
-                known = waiting.get(key).info.wanted
-                # Two songs of a playlist can lead to one video.
-                known.extend(w for w in options.wanted if w not in known)
-                return {'status': 'ok', 'msg': f'Already in queue: {title}'}
-            duration = _media_duration(entry.get('duration'))
-            if duration and options.clip_start is not None and options.clip_start >= duration:
-                length = yt_dlp.utils.formatSeconds(int(duration))
-                return {'status': 'error', 'msg': f'The start time is after the end of the song, which is {length} long.'}
-            dl = DownloadInfo(
-                id=entry['id'],
-                title=entry.get('title') or entry['id'],
-                url=key,
-                error=error,
-                entry=entry,
-                live_status=entry.get('live_status'),
-                live_release_timestamp=entry.get('release_timestamp'),
-                **options.download_info_fields(),
-            )
-            error = await self.__add_download(dl, options.auto_start)
-            if error is not None:
-                # Must not read as success.
-                return error
-            return {'status': 'ok'}
         return {'status': 'error', 'msg': f'Unsupported resource "{etype}"'}
 
     async def __record_add_failure(self, url, msg, options: DownloadOptions, entry=None):
@@ -2121,30 +2178,35 @@ class DownloadQueue:
         """
         self._refused_until = 0.0
         downloads = []
-        for song in songs:
-            url, wanted = song['url'], list(song.get('wanted') or ())
-            self._canceled_urls.discard(url)
-            waiting = next((q for q in (self.queue, self.pending) if q.exists(url)), None)
-            if waiting is not None:
-                known = waiting.get(url).info.wanted
-                known.extend(w for w in wanted if w not in known)
-                continue
-            info = DownloadInfo(
-                id=song['id'], title=song['title'], url=url, error=None,
-                entry={'duration': song.get('duration')},
-                **self._fixed_options().replace(wanted=tuple(wanted)).download_info_fields())
-            download, error = self.__make_download(info)
-            if error is not None:
-                raise OSError(error['msg'])
-            info.status = 'queued'
-            downloads.append(download)
-        await self.queue.put_all(downloads)
+        async with self._adding:
+            for song in songs:
+                url, wanted = song['url'], list(song.get('wanted') or ())
+                self._canceled_urls.discard(url)
+                waiting = next((q for q in (self.queue, self.pending) if q.exists(url)), None)
+                if waiting is not None:
+                    known = waiting.get(url).info.wanted
+                    known.extend(w for w in wanted if w not in known)
+                    continue
+                info = DownloadInfo(
+                    id=song['id'], title=song['title'], url=url, error=None,
+                    entry={'duration': song.get('duration')},
+                    **self._fixed_options().replace(wanted=tuple(wanted)).download_info_fields())
+                download, error = self.__make_download(info)
+                if error is not None:
+                    raise OSError(error['msg'])
+                info.status = 'queued'
+                downloads.append(download)
+            await self.queue.put_all(downloads)
+        # Before any of them starts: one that fails at once is listed there again.
+        again = [d.info.url for d in downloads if self.done.exists(d.info.url)]
+        await self.done.delete_all(again, must_save=False)
+        for url in again:
+            await self.notifier.cleared(url)
         for download in downloads:
+            if download.canceled:
+                continue  # meanwhile, and the browsers were told
             bg_tasks.create_task(self.__start_download(download), name="start_download")
             await self.notifier.added(download.info)
-            if self.done.exists(download.info.url):
-                await self.done.delete(download.info.url, must_save=False)
-                await self.notifier.cleared(download.info.url)
         return {'status': 'ok'}
 
     async def add(self, url, options: DownloadOptions, *, already=None, _add_gen=None, retry_entry=None):
@@ -2273,7 +2335,8 @@ class DownloadQueue:
                 dl.cancel()
             else:
                 dl.canceled = True
-                await self.queue.delete(id)
+                # Even on a full disk: it won't start any more, so it can't stay listed.
+                await self.queue.delete(id, must_save=False)
                 await self.notifier.canceled(id)
         return {'status': 'ok'}
 
@@ -2283,6 +2346,7 @@ class DownloadQueue:
         # 'ask' mode those paths keep the files (there's nobody to ask).
         mode = self.config.DELETE_FILE_ON_TRASHCAN
         should_delete = mode == 'true' or (mode == 'ask' and delete_files)
+        cleared = []
         for id in ids:
             if not self.done.exists(id):
                 log.warning(f'requested delete for non-existent download {id}')
@@ -2316,7 +2380,10 @@ class DownloadQueue:
                             pass
                         except OSError as e:
                             log.warning(f'deleting file "{rel_name}" for download {id} failed with error message {e!r}')
-            await self.done.delete(id)
+            cleared.append(id)
+        # One write: each takes longer the more songs are listed.
+        await self.done.delete_all(cleared)
+        for id in cleared:
             await self.notifier.cleared(id)
         return {'status': 'ok'}
 

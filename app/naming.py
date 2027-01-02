@@ -266,13 +266,15 @@ class NameClaims:
     def choose(
         self, directory: str, stem: str, video_id: str, key: str,
         usable: Callable[[str], bool] = lambda path: True,
+        waiting: Callable[[], None] = lambda: None,
     ) -> str:
         """The stem to save under, claimed for this download.
 
         Raises AlreadyDownloaded when this same video is already there. Waits
         while another download of this same video is running, since that decides
-        it. A name held by a different video is left alone, and this one gets
-        its ID added. This video's file is replaced when it isn't *usable*.
+        it, and calls *waiting* each time it looks. A name held by a different
+        video is left alone, and this one gets its ID added. This video's file
+        is replaced when it isn't *usable*.
         """
         safe_id = sanitize_filename(video_id, restricted=True)[:_MAX_ID_CHARS] or 'video'
         with_id = f'{stem} [{safe_id}]'
@@ -305,6 +307,7 @@ class NameClaims:
                 # not unique, across two sites. Never overwrite either.
                 with_id = f'{with_id} {hashlib.sha256(key.encode()).hexdigest()[:8]}'
                 continue
+            waiting()
             time.sleep(self._WAIT_SECONDS)
 
     def release_all(self) -> None:
@@ -333,8 +336,10 @@ class SongNamePreProcessor(PostProcessor):
     def __init__(
         self, downloader=None, *, directory: str, claims: NameClaims, clip: str = '',
         problem: Callable[[str, Any], str] = lambda path, duration: '',
+        waiting: Callable[[], None] = lambda: None,
     ):
         super().__init__(downloader)
+        self._waiting = waiting
         self._problem = problem
         self._directory = directory
         self._claims = claims
@@ -353,5 +358,6 @@ class SongNamePreProcessor(PostProcessor):
         info[NAME_FIELD] = self._claims.choose(
             self._directory, file_stem(name), str(info.get('id') or ''),
             _clip_key(video_key(url, info.get('id')), self._clip),
-            usable=lambda path: not self._problem(path, info.get('duration')))
+            usable=lambda path: not self._problem(path, info.get('duration')),
+            waiting=self._waiting)
         return [], info

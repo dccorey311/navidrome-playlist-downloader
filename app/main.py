@@ -20,7 +20,7 @@ from watchfiles import awatch
 
 import bg_tasks
 import format_catalog
-from ytdl import DownloadQueueNotifier, DownloadQueue, Download
+from ytdl import DownloadQueueNotifier, DownloadQueue
 from feeds import browse_playlist
 from cookie_file import BOM, cookie_problem
 from navidrome import server as navidrome_server
@@ -523,13 +523,12 @@ async def _download_queue_startup(app):
     await dqueue.initialize()
 
 
-async def _shutdown_download_manager(app):
+async def _close_download_queue(app):
     dqueue.close()
-    Download.shutdown_manager()
 
 
 app.on_startup.append(_download_queue_startup)
-app.on_cleanup.append(_shutdown_download_manager)
+app.on_cleanup.append(_close_download_queue)
 
 
 async def _schedule_nightly_update() -> None:
