@@ -53,6 +53,7 @@ lyrics:
 """
 
 NO_ALBUM = "It has no album, so Navidrome would show it under [Unknown Album]."
+CHANGED = "beets changed its name, album or cover."
 TAGS = {"TIT2": "title", "TPE1": "artist", "TALB": "album"}
 PLACEHOLDER = re.compile(
     r"[\[<(]?\s*unknown (?:album|artist|title)\s*[\])>]?|[\[<]unknown[\]>]", re.IGNORECASE
@@ -299,12 +300,16 @@ class Sorter:
         """Bring one song from the hidden folder into the library, or hold it."""
         if problem := problem_with(path, self.ffmpeg):
             return self.hold(path, problem)
+        note = read_note(path.parent)
         before = identity(path)
+        if note.get("identity", before) != before:  # taken back, and then stopped
+            return self.hold(path, CHANGED)
         songs = self.songs()
         if twin := self._twin(path, songs):
             with contextlib.suppress(ValueError):
                 twin = twin.relative_to(self.library)
             return self.hold(path, f"It is in your library already: {twin}")
+        write_note(path.parent, {"name": path.name, "identity": before, "known": list(songs)})
         _, said = self._beet("import", "-q", "-A", str(path))
         new = {n: song for n, song in self.songs().items() if n not in songs}
         if len(new) != 1:
@@ -315,24 +320,36 @@ class Sorter:
         if not arrived.exists() or path.exists():
             self.forget(number)
             raise BeetsFailed(f"The file wasn't moved. {said[-300:]}")
+        return self._finish(path, number, arrived, before)
+
+    def _finish(self, path, number, arrived, before):
+        """Add the lyrics to a song that beets has moved, and take it back if it isn't the same."""
         try:
             self._beet("lyrics", f"id:{number}", timeout=300)
         except BeetsFailed as exc:
             self.log(f"No lyrics for {path.name}: {exc}")
         problem = problem_with(arrived, self.ffmpeg)
         if not problem and identity(arrived) != before:
-            problem = "beets changed its name, album or cover."
+            problem = CHANGED
         if problem:
-            self.forget(number)
+            # In this order, so that it is never in the library without beets knowing it.
             move(arrived, path)
+            self.forget(number)
+            write_note(path.parent, {"name": path.name, "identity": before, "known": None})
             return self.hold(path, problem)
         self.log(f"Sorted {path.name} into {arrived}")
         return arrived
 
     def _sort_folder(self, folder):
         """Sort the song in its own hidden folder, then remove that."""
-        arrived = None
-        for path in [p for p in folder.iterdir() if is_song(p)]:
+        arrived, paths = None, [p for p in folder.iterdir() if is_song(p)]
+        note = read_note(folder)
+        if not paths and note.get("known") is not None:
+            # Stopped after beets had moved it. The one it didn't know before is this song.
+            new = [(n, song[0]) for n, song in self.songs().items() if n not in note["known"]]
+            if len(new) == 1 and new[0][1].exists():
+                return self._finish_stopped(folder, note, *new[0])
+        for path in paths:
             try:
                 arrived = self.sort(path) or arrived
                 self._failed.pop(path.name, None)
@@ -346,6 +363,11 @@ class Sorter:
                 if not path.exists():
                     self._clear_up(folder, self.songs())
                 self.hold(path, f"beets could not sort it: {exc}")
+        shutil.rmtree(folder)
+        return arrived
+
+    def _finish_stopped(self, folder, note, number, song):
+        arrived = self._finish(folder / note["name"], number, song, note["identity"])
         shutil.rmtree(folder)
         return arrived
 
@@ -369,12 +391,19 @@ class Sorter:
     def _clear_up(self, folder, songs):
         """Undo what beets had half done with the song in *folder*."""
         listed = {path for path, *_ in songs.values()}
-        for number, (path, *_) in songs.items():
-            if path.parent == folder:
-                self.forget(number)
         left = next((p for p in folder.iterdir() if is_song(p)), None)
         wanted = read_note(folder)
-        if left is None and not wanted:
+        known = wanted.get("known")
+        for number, (path, *_) in songs.items():
+            # The second is a song that was being taken back from the library.
+            if path.parent == folder or (
+                    left and known is not None and number not in known and not path.exists()):
+                self.forget(number)
+        if left is None and known is not None and any(
+                number not in known and path.exists() for number, (path, *_) in songs.items()):
+            return  # beets was done with it
+        # Without beets having had it, a file like it in the library is another one.
+        if wanted.get("known", ()) is None or (left is None and not wanted):
             return
         for path in [p for p in self.library.rglob("*") if is_song(p)]:
             if left is not None:
@@ -412,9 +441,8 @@ class Sorter:
         """Move a song out of sight, into a folder of its own: two can have the same name."""
         self.work.mkdir(exist_ok=True)
         folder = Path(tempfile.mkdtemp(prefix=f"{time.time_ns()}-", dir=self.work))
-        note = {"name": path.name, "identity": identity(path)}
         try:
-            (folder / "song.json").write_text(json.dumps(note), encoding="utf-8")
+            write_note(folder, {"name": path.name, "identity": identity(path), "known": None})
             os.replace(path, folder / path.name)
         except OSError:
             shutil.rmtree(folder)
@@ -452,6 +480,13 @@ class Sorter:
 
 def is_song(path):
     return path.suffix.lower() == ".mp3" and not path.name.startswith(".") and path.is_file()
+
+
+def write_note(folder, note):
+    """*known*: the numbers of beets' songs before this one, or None until beets gets it."""
+    part = folder / "song.json.part"
+    part.write_text(json.dumps(note), encoding="utf-8")
+    os.replace(part, folder / "song.json")
 
 
 def read_note(folder):

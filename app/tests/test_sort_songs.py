@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import sys
@@ -48,6 +49,14 @@ class Server:
         path.parent.mkdir(exist_ok=True)
         self.make(*pictures, **tags).replace(path)
         return path
+
+    def reset(self) -> None:
+        """As if nothing had been sorted yet."""
+        for name in self.listed():
+            (self.library / name).unlink()
+        sort_songs.shutil.rmtree(self.downloads / ".held", ignore_errors=True)
+        self.tell(songs={})
+        self.restart()
 
     def run(self) -> bool:
         return self.sorter.once()
@@ -142,6 +151,52 @@ def test_a_power_cut_while_a_song_is_taken_does_not_stop_the_sorting(server, wri
     (folder / "song.json").write_text(written)
     assert server.run() is True
     assert server.songs() == [ONE] and server.left() == []
+
+
+@pytest.mark.parametrize("tags, arrives", [
+    ({}, True), ({"album": None}, False), ({"renamed": True}, False)])
+def test_a_stop_at_any_step_changes_nothing_about_the_end(server, monkeypatch, tags, arrives):
+    """The script itself is stopped, after each file that it moves and each call of beets."""
+    server.sorter.ffmpeg = None
+    other = server.library / "theirs.mp3"  # beets doesn't know it
+    album = tags.get("album", "Album")
+    server.make(album=album).replace(other)
+    with open(other, "ab") as file:
+        file.write(b"another copy")
+    if "renamed" in tags:
+        server.tell(rename="Song (Live)")
+    step, left = 0, 0
+
+    def counted(real):
+        def call(*args, **kwargs):
+            nonlocal left
+            result = real(*args, **kwargs)
+            left -= 1
+            if left == 0:
+                raise KeyboardInterrupt
+            return result
+        return call
+
+    while left <= 0:  # until a run has fewer steps
+        step += 1
+        server.put(album=album)
+        with monkeypatch.context() as patch, contextlib.suppress(KeyboardInterrupt):
+            left = step
+            patch.setattr(sort_songs.os, "replace", counted(sort_songs.os.replace))
+            patch.setattr(server.sorter, "_beet", counted(server.sorter._beet))
+            server.run()
+        server.restart()
+        server.sorter.ffmpeg = None
+        server.run()
+        assert other.exists(), step
+        assert server.left() == [], step
+        arrived = [name for name in server.songs() if name != other.name]
+        assert server.listed() == arrived == ([ONE] if arrives else []), step
+        assert list(server.held()) == ([] if arrives else ["a.mp3"]), step
+        if arrives:
+            assert ID3(server.library / ONE).getall("USLT"), step
+        server.reset()
+    assert step > 4
 
 
 def test_a_song_that_is_there_already_is_not_doubled(server):
