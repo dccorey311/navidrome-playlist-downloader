@@ -48,11 +48,15 @@ export class DownloadsService {
     .pipe(takeUntilDestroyed())
     .subscribe((strdata: string) => {
       this.loading = false;
-      const data: [[[string, Download]], [[string, Download]]] = JSON.parse(strdata);
-      this.queue.clear();
-      data[0].forEach(entry => this.queue.set(...entry));
-      this.done.clear();
-      data[1].forEach(entry => this.done.set(...entry));
+      const data: [[string, Download][], [string, Download][]] = JSON.parse(strdata);
+      // Sent again whenever a phone wakes up: what was ticked before stays ticked.
+      const refill = (list: Map<string, Download>, entries: [string, Download][]) => {
+        const old = new Map(list);
+        list.clear();
+        entries.forEach(([key, dl]) => list.set(key, { ...dl, checked: !!old.get(key)?.checked }));
+      };
+      refill(this.queue, data[0]);
+      refill(this.done, data[1]);
       this.queueChanged.next();
       this.doneChanged.next();
     });

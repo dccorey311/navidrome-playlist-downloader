@@ -56,6 +56,20 @@ describe('DownloadsService', () => {
     expect(seen).toEqual([catalog]);
   });
 
+  it('keeps the ticks when the connection comes back', () => {
+    const all = JSON.stringify([
+      [['q', { url: 'q' }]],
+      [['a', { url: 'a' }], ['b', { url: 'b' }]],
+    ]);
+    socket.emit('all', all);
+    service.queue.get('q')!.checked = true;
+    service.done.get('b')!.checked = true;
+    socket.emit('all', all);
+    expect(service.queue.get('q')!.checked).toBe(true);
+    expect(service.done.get('a')!.checked).toBe(false);
+    expect(service.done.get('b')!.checked).toBe(true);
+  });
+
   it('retry() posts the failed download id', () => {
     service.retry('https://example.com/v').subscribe();
     const req = httpMock.expectOne('retry');
