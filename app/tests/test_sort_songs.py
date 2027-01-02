@@ -252,6 +252,44 @@ def test_odd_names(server):
     assert len(server.songs()) == 3 and server.held() == {}
 
 
+def test_a_song_is_never_held_without_its_reason(server, monkeypatch):
+    server.put(album=None)
+    real = sort_songs.os.replace
+
+    def stopped(old, new):
+        real(old, new)
+        if Path(new).parent.name == ".held":
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(sort_songs.os, "replace", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        server.run()
+    monkeypatch.setattr(sort_songs.os, "replace", real)
+    server.restart()
+    server.run()
+    assert list(server.held()) == ["a.mp3"] and server.left() == []
+    assert [p.name for p in (server.downloads / ".held").glob("*.mp3")] == ["a.mp3"]
+
+
+@pytest.mark.parametrize("stem", ["夜" * 83, "caf\udce9"])
+def test_a_song_with_an_odd_name_is_held_with_its_reason(server, monkeypatch, stem):
+    """One of nearly 255 bytes, and one with a byte that is no UTF-8."""
+    def checked(real):
+        def call(path, *args, **kwargs):  # Windows counts characters instead
+            if len(Path(path).name.encode("utf-8", "surrogateescape")) > 255:
+                raise OSError(36, "File name too long")
+            return real(path, *args, **kwargs)
+        return call
+
+    for name in ("write_text", "exists"):
+        monkeypatch.setattr(sort_songs.Path, name, checked(getattr(Path, name)))
+    monkeypatch.setattr(sort_songs.os, "fsencode", lambda text: text.encode("utf-8", "surrogateescape"))
+    server.put(f"{stem}.mp3", album=None)
+    server.run()
+    assert ["no album" in reason for reason in server.held().values()] == [True]
+    assert server.left() == []
+
+
 def test_two_held_songs_of_one_name_are_both_kept(server):
     for _ in range(2):
         server.put(album=None)

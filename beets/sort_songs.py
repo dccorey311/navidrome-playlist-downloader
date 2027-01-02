@@ -34,6 +34,7 @@ from mutagen.mp3 import MP3, BitrateMode
 QUIET_S = 120  # how long a file must not change before it counts as complete
 LOOK_S = 20
 TRIES = 3  # before a song is held that beets itself can't handle
+MAX_STEM_BYTES = 200
 MIN_COVER_PIXELS = 200
 MAX_COVER_SLANT = 0.03
 MAX_SECONDS_OFF = 2.0
@@ -258,15 +259,20 @@ class Sorter:
     def hold(self, path, reason):
         """Keep a song out of sight, with the reason where the Playlist Downloader finds it."""
         self.held.mkdir(exist_ok=True)
-        target, number = self.held / path.name, 1
+        # Room for what is added to the name: a file system allows 255 bytes.
+        stem = path.stem
+        if len(os.fsencode(stem)) > MAX_STEM_BYTES:
+            stem = os.fsencode(stem)[:MAX_STEM_BYTES].decode("utf-8", "ignore")
+        target, number = self.held / f"{stem}{path.suffix}", 1
         while target.exists():
             number += 1
-            target = self.held / f"{path.stem} ({number}){path.suffix}"
-        os.replace(path, target)
+            target = self.held / f"{stem} ({number}){path.suffix}"
+        # The reason first: when this stops in between, the song is looked at again.
         note = {"file": path.name, "kept_as": target.name, "reason": reason, "time": time.time()}
         part = self.held / f".{target.name}.part"
-        part.write_text(json.dumps(note, ensure_ascii=False), encoding="utf-8")
+        part.write_text(json.dumps(note), encoding="utf-8")
         os.replace(part, self.held / f"{target.name}.json")
+        os.replace(path, target)
         self.log(f"Held back {path.name}: {reason}")
 
     def _twin(self, path, songs):
@@ -480,6 +486,8 @@ def main():
     parser.add_argument("--downloads", default="/Downloads")
     parser.add_argument("--library", default="/Music")
     options = parser.parse_args()
+    # A name can have bytes that are no text, which would stop everything here.
+    sys.stdout.reconfigure(errors="backslashreplace")
     sorter = Sorter(options.downloads, options.library, log=lambda text: print(text, flush=True))
     for name in (signal.SIGTERM, signal.SIGINT):
         # The song that is being sorted is finished first.
