@@ -134,6 +134,16 @@ def test_a_power_cut_loses_and_doubles_nothing(server, step):
     assert server.left() == [] and server.held() == {}
 
 
+@pytest.mark.parametrize("written", ["", '{"name": "a.m'])
+def test_a_power_cut_while_a_song_is_taken_does_not_stop_the_sorting(server, written):
+    server.put()
+    folder = server.downloads / ".sorting/1-x"
+    folder.mkdir(parents=True)
+    (folder / "song.json").write_text(written)
+    assert server.run() is True
+    assert server.songs() == [ONE] and server.left() == []
+
+
 def test_a_song_that_is_there_already_is_not_doubled(server):
     server.put(title="One Kiss", artist="Calvin Harris, Dua Lipa")
     server.run()

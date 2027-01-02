@@ -367,10 +367,9 @@ class Sorter:
             if path.parent == folder:
                 self.forget(number)
         left = next((p for p in folder.iterdir() if is_song(p)), None)
-        note = folder / "song.json"
-        if left is None and not note.exists():
+        wanted = read_note(folder)
+        if left is None and not wanted:
             return
-        wanted = json.loads(note.read_text(encoding="utf-8")) if note.exists() else None
         for path in [p for p in self.library.rglob("*") if is_song(p)]:
             if left is not None:
                 # beets copies to another disk and then deletes the file here.
@@ -447,6 +446,14 @@ class Sorter:
 
 def is_song(path):
     return path.suffix.lower() == ".mp3" and not path.name.startswith(".") and path.is_file()
+
+
+def read_note(folder):
+    """What take() wrote about the song, or {} if it was stopped while writing."""
+    try:
+        return json.loads((folder / "song.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
 
 
 def digest(path):
