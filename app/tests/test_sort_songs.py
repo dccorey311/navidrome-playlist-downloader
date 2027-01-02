@@ -211,6 +211,14 @@ def test_a_song_that_is_there_already_is_not_doubled(server):
     assert len(server.songs()) == 3
 
 
+@pytest.mark.parametrize("one, other, same", [
+    ("तेरा", "तेरी", False), ("รัก", "รก", False), ("Café", "Cafe\u0301", True), ("I ❤️ U", "i ❤ u", True),
+    ("Don't Stop", "DON’T STOP!", True), ("7/11", "711", False),
+])
+def test_which_titles_are_the_same(one, other, same):
+    assert (sort_songs.song_key(one, "Ana") == sort_songs.song_key(other, "Ana")) is same
+
+
 def test_a_song_whose_file_was_deleted_can_come_back(server):
     server.put()
     server.put("b.mp3", title="Other")

@@ -190,7 +190,14 @@ def identity(path):
 
 
 def words(text):
-    return re.sub(r"\W+", " ", unicodedata.normalize("NFKC", text).casefold()).strip()
+    text = unicodedata.normalize("NFKC", text).casefold()
+    # The vowel signs of Hindi, Thai and others are no "word characters", but tell words apart.
+    # \ufe0e and \ufe0f only choose how an emoji looks.
+    def sign(found):
+        mark = unicodedata.category(found[0])[0] == "M" and found[0] not in "\ufe0e\ufe0f"
+        return found[0] if mark else " "
+
+    return " ".join(re.sub(r"\W", sign, text).split())
 
 
 def song_key(title, artist):
