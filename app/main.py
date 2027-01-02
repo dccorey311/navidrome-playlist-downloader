@@ -22,7 +22,7 @@ import bg_tasks
 import format_catalog
 from ytdl import DownloadQueueNotifier, DownloadQueue, Download
 from feeds import browse_playlist
-from cookie_file import cookie_problem
+from cookie_file import BOM, cookie_problem
 from navidrome import server as navidrome_server
 from navidrome.config import get_settings
 from navidrome.security import GATE, MAX_BODY_BYTES, login_guard, session_cookie
@@ -795,7 +795,7 @@ async def upload_cookies(request):
 
     tmp_cookie_path = f"{COOKIES_PATH}.tmp"
     with open(tmp_cookie_path, 'wb') as f:
-        f.write(content)
+        f.write(content.removeprefix(BOM))  # yt-dlp can't read a file that has one
     # Cookies are sensitive auth material; restrict to owner read/write only
     # (the container's default umask would otherwise leave them group/world readable).
     try:

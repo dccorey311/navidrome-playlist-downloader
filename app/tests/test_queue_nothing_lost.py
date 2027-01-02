@@ -155,6 +155,11 @@ def _cookie(name=b"SID", domain=b".youtube.com", expires=b"4102444800"):
     (HEADER + _cookie(domain=b".notyoutube.com"), "no YouTube cookies"),
     (HEADER + _cookie(b"PREF"), "not of somebody who is signed in"),
     (HEADER + _cookie(expires=b"1000000000"), "expired"),
+    (HEADER + _cookie(expires=b"1000000000.5"), "expired"),
+    (HEADER + _cookie(expires="²".encode()), "damaged"),
+    # yt-dlp refuses the whole file for one such line.
+    (HEADER + _cookie() + _cookie(domain=b"www.youtube.com"), "damaged"),
+    (HEADER + _cookie() + b'{"made-up": 1}\n', "damaged"),
 ])
 def test_a_cookies_file_is_checked(content, problem):
     said = cookie_problem(content)
